@@ -112,96 +112,96 @@ Run:
 Example output from a healthy system with all seven servers:
 
     Synchronization status:
-    \tDispersion:\t0.000137s
-    \tDelay:\t\t0.024822s
-    \tStratum:\t2
+     Dispersion: 0.000137s
+     Delay: 0.024822s
+     Stratum:2
     
     Sources:
     
     brazil.time.system76.com:4460 18.228.202.30:123 [NTS] (7)
-    \tOffset:\t\t\t-0.005129
-    \tUncertainty:\t\t±0.000341
-    \tDelay:\t\t\t±0.131975
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.001663s
-    \tRoot delay:\t\t0.001083s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   -0.005129
+     Uncertainty:  ±0.000341
+     Delay:   ±0.131975
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.001663s
+     Root delay:  0.001083s
+     NTS cookies:  8/8 available
     
     ntppool1.time.nl:4460 94.198.159.15:123 [NTS] (5)
-    \tOffset:\t\t\t-0.000165
-    \tUncertainty:\t\t±0.000592
-    \tDelay:\t\t\t±0.108101
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.000015s
-    \tRoot delay:\t\t0.000015s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   -0.000165
+     Uncertainty:  ±0.000592
+     Delay:   ±0.108101
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.000015s
+     Root delay:  0.000015s
+     NTS cookies:  8/8 available
     
     nts.teambelgium.net:4460 91.177.126.188:123 [NTS] (4)
-    \tOffset:\t\t\t-0.001769
-    \tUncertainty:\t\t±0.000466
-    \tDelay:\t\t\t±0.101369
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.000015s
-    \tRoot delay:\t\t0.000015s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   -0.001769
+     Uncertainty:  ±0.000466
+     Delay:   ±0.101369
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.000015s
+     Root delay:  0.000015s
+     NTS cookies:  8/8 available
     
     ohio.time.system76.com:4460 3.134.129.152:123 [NTS] (2)
-    \tOffset:\t\t\t+0.003098
-    \tUncertainty:\t\t±0.000406
-    \tDelay:\t\t\t±0.029935
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.002136s
-    \tRoot delay:\t\t0.021332s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   +0.003098
+     Uncertainty:  ±0.000406
+     Delay:   ±0.029935
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.002136s
+     Root delay:  0.021332s
+     NTS cookies:  8/8 available
     
     time.cincura.net:4460 85.163.168.227:123 [NTS] (6)
-    \tOffset:\t\t\t+0.000507
-    \tUncertainty:\t\t±0.000443
-    \tDelay:\t\t\t±0.116651
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.000031s
-    \tRoot delay:\t\t0.000015s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   +0.000507
+     Uncertainty:  ±0.000443
+     Delay:   ±0.116651
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.000031s
+     Root delay:  0.000015s
+     NTS cookies:  8/8 available
     
     time.cloudflare.com:4460 162.159.200.1:123 [NTS] (1)
-    \tOffset:\t\t\t+0.001761
-    \tUncertainty:\t\t±0.000346
-    \tDelay:\t\t\t±0.011394
-    \tPoll interval:\t\t64s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.000610s
-    \tRoot delay:\t\t0.013428s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   +0.001761
+     Uncertainty:  ±0.000346
+     Delay:   ±0.011394
+     Poll interval:  64s
+     Missing polls:  0
+     Root dispersion: 0.000610s
+     Root delay:  0.013428s
+     NTS cookies:  8/8 available
     
     time.web-clock.ca:4460 173.206.104.134:123 [NTS] (3)
-    \tOffset:\t\t\t+0.000342
-    \tUncertainty:\t\t±0.000188
-    \tDelay:\t\t\t±0.035697
-    \tPoll interval:\t\t32s
-    \tMissing polls:\t\t0
-    \tRoot dispersion:\t0.000031s
-    \tRoot delay:\t\t0.000015s
-    \tNTS cookies:\t\t8/8 available
+     Offset:   +0.000342
+     Uncertainty:  ±0.000188
+     Delay:   ±0.035697
+     Poll interval:  32s
+     Missing polls:  0
+     Root dispersion: 0.000031s
+     Root delay:  0.000015s
+     NTS cookies:  8/8 available
     
     Servers:
     
     192.168.1.1:123
-    \tIgnored\t\t\t0
-    \tResponse send errors\t0
-    \tNTS NAK\t\t\t0
-    \tReceived\t\t311
-    \tAccepted\t\t311
-    \tDenied\t\t\t0
-    \tRate limited\t\t0
-    \tNTS Received\t\t0
-    \tNTS Accepted\t\t0
-    \tNTS Denied\t\t0
-    \tNTS Rate limited\t0
+     Ignored   0
+     Response send errors t0
+     NTS NAK   0
+     Received  311
+     Accepted  311
+     Denied   0
+     Rate limited  0
+     NTS Received  0
+     NTS Accepted  0
+     NTS Denied  0
+     NTS Rate limited 0
     
 
 Look for:
