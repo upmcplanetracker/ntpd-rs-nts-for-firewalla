@@ -439,3 +439,8 @@ Final Notes
 *   The script is designed to be low-risk and completely revertible. It leaves no orphaned configuration and tracks its own health metrics.
 *   The `post_main.d` hook ensures the script runs after every boot and network change, keeping your NTP interception and NTS encryption always active.
 
+If you are interested in this you may also be interested in my other Firewalla/Unbound repos-
+- [Build and user a newer version of Unbound than stock](https://github.com/upmcplanetracker/firewalla-update-unbound)
+- [Configuring Unbound on Firewalla to use DNS-over-TLS](https://github.com/upmcplanetracker/firewalla-unbound-DoT-config)
+- [Adding Huge Blocklists to FW via Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists)
+
