@@ -74,7 +74,7 @@ The script will:
 *   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/home/pi/.firewalla/config/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
 *   **Apply** `iptables` and `ip6tables` redirect rules in a dedicated `NTPD_RS_INTERCEPT` nat chain, rebuilt on every run, so NTP traffic on all LAN interfaces reaches the local ntpd-rs.
 *   **Add** a systemd override so ntpd-rs restarts automatically if it crashes (the upstream unit ships with `Restart=no`).
-*   **Use** seven working (as of July 2026) NTS servers, defined in `/home/pi/.firewalla/config/ntpd-rs.env`.
+*   **Use** six working (as of December 2026) NTS servers, defined in `/home/pi/.firewalla/config/ntpd-rs.env`.
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running.
 
@@ -92,8 +92,7 @@ All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not 
       "ntppool1.time.nl:94.198.159.15"
       "ohio.time.system76.com:3.134.129.152"
       "time.cincura.net:85.163.168.227"
-      "nts.teambelgium.net:91.177.126.188"
-      "time.web-clock.ca:173.206.104.134"
+      "nts.teambelgium.net:62.235.216.66"
       "brazil.time.system76.com:18.228.202.30"
     )
 
@@ -132,7 +131,7 @@ Run:
 
     sudo ntp-ctl status
 
-Example output from a healthy system (abridged to two of the seven sources):
+Example output from a healthy system (abridged to two of the six sources):
 
     Synchronization status:
             Dispersion:     0.000137s
@@ -253,7 +252,7 @@ Troubleshooting FAQ
 
 Missing polls and a drop in available cookies (e.g. `5/8` instead of `8/8`) usually indicate that the server is temporarily unreachable or the NTS key exchange is struggling. The daemon will keep retrying. If the problem persists, check DNS and network reachability.
 
-**Example of a struggling server** (from a previous test configuration -- _not_ part of the default seven servers anymore):
+**Example of a struggling server** (from a previous test configuration -- _not_ part of the default servers anymore):
 
     ptbtime1.ptb.de:4460 192.53.103.108:123 [NTS] (52)
             Offset:                 +0.000000
@@ -341,8 +340,7 @@ Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` 
     94.198.159.15    ntppool1.time.nl
     3.134.129.152    ohio.time.system76.com
     85.163.168.227   time.cincura.net
-    91.177.126.188   nts.teambelgium.net
-    173.206.104.134  time.web-clock.ca
+    62.235.216.66    nts.teambelgium.net
     18.228.202.30    brazil.time.system76.com
     # END NTPD-RS HOSTS
 
@@ -354,14 +352,14 @@ Note that `/etc/hosts` is system-wide: if the Firewalla's DNS service reads it, 
 
 If a LAN interface has an IPv6 ULA (`fc00::/7`) or global address, ntpd-rs listens on it and `ip6tables` DNATs that interface's NTP traffic to it. A ULA is preferred because it doesn't change when your ISP's delegated prefix does; if only a global address exists and the prefix changes, the next run of the script picks up the new address. Interfaces without such an address get no IPv6 rule, so IPv6 NTP from them goes out unintercepted rather than being dropped.
 
-### Why 7 Servers?
+### Why 6 Servers?
 
-The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **seven** servers that were consistently reachable and delivered correct time. We included all seven in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/home/pi/.firewalla/config/ntpd-rs.env` and running `--update-config`. The chosen servers are:
+The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **six** servers that were consistently reachable and delivered correct time (as of December 2026; `time.web-clock.ca` was dropped because its port 4460 no longer speaks NTS-KE). We included all six in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/home/pi/.firewalla/config/ntpd-rs.env` and running `--update-config`. The chosen servers are:
 
 *   **Cloudflare** -- Global anycast, highly reliable.
 *   **TimeNL** -- Run by SIDN Labs (the operator of the `.nl` domain), stable European time.
 *   **System76** (Ohio & Brazil) -- US and South American redundancy.
-*   **Cincura.net, TeamBelgium, Web-Clock.ca** -- Community-maintained, geographically diverse.
+*   **Cincura.net, TeamBelgium** -- Community-maintained, geographically diverse.
 
 **Limitation:** If any of these IPs change (rare), you'll need to update them in `/home/pi/.firewalla/config/ntpd-rs.env` and re-run with `--update-config`.
 

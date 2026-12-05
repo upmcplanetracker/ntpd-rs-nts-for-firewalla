@@ -585,17 +585,19 @@ remove_legacy_rules() {
     # Rules added by earlier versions of this script directly in PREROUTING.
     while read -r line; do
         read -r -a args <<< "${line/#-A /-D }"
-        "$tool" -t nat "${args[@]}" 2>/dev/null || true
+        "$tool" -t nat "${args[@]}" >/dev/null 2>&1 || true
     done < <("$tool" -t nat -S PREROUTING 2>/dev/null \
              | grep -E '^-A PREROUTING -i [^ ]+ -p udp -m udp --dport 123 -j REDIRECT --to-ports 123$' || true)
 }
 
 reset_nat_chain() {
     local tool="$1"
-    "$tool" -t nat -N "$NAT_CHAIN" 2>/dev/null || true
-    "$tool" -t nat -F "$NAT_CHAIN"
-    "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" 2>/dev/null \
-        || "$tool" -t nat -A PREROUTING -j "$NAT_CHAIN"
+    # Some iptables builds (Firewalla's included) echo the rule on stdout for
+    # -C/-A/-N; discard it so it doesn't clutter the run output.
+    "$tool" -t nat -N "$NAT_CHAIN" >/dev/null 2>&1 || true
+    "$tool" -t nat -F "$NAT_CHAIN" >/dev/null
+    "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1 \
+        || "$tool" -t nat -A PREROUTING -j "$NAT_CHAIN" >/dev/null
 }
 
 apply_intercept_rules() {
@@ -604,7 +606,7 @@ apply_intercept_rules() {
     reset_nat_chain "$IPTABLES"
     for iface in "${LAN_IFACES[@]}"; do
         log "IPv4 intercept on ${iface} -> local ntpd-rs"
-        $IPTABLES -t nat -A "$NAT_CHAIN" -i "$iface" -p udp --dport 123 -j REDIRECT --to-ports 123
+        $IPTABLES -t nat -A "$NAT_CHAIN" -i "$iface" -p udp --dport 123 -j REDIRECT --to-ports 123 >/dev/null
     done
 
     if ! $IP6TABLES -t nat -S PREROUTING &>/dev/null; then
@@ -619,7 +621,7 @@ apply_intercept_rules() {
         [ -n "${LAN_V6_TARGET[$iface]:-}" ] || continue
         log "IPv6 intercept on ${iface} -> [${LAN_V6_TARGET[$iface]}]:123"
         $IP6TABLES -t nat -A "$NAT_CHAIN" -i "$iface" -p udp --dport 123 \
-            -j DNAT --to-destination "[${LAN_V6_TARGET[$iface]}]:123"
+            -j DNAT --to-destination "[${LAN_V6_TARGET[$iface]}]:123" >/dev/null
     done
 }
 
@@ -627,8 +629,8 @@ remove_intercept_rules() {
     local tool
     for tool in "$IPTABLES" "$IP6TABLES"; do
         remove_legacy_rules "$tool"
-        while "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" 2>/dev/null; do
-            "$tool" -t nat -D PREROUTING -j "$NAT_CHAIN"
+        while "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1; do
+            "$tool" -t nat -D PREROUTING -j "$NAT_CHAIN" >/dev/null
         done
         "$tool" -t nat -F "$NAT_CHAIN" 2>/dev/null || true
         "$tool" -t nat -X "$NAT_CHAIN" 2>/dev/null || true
