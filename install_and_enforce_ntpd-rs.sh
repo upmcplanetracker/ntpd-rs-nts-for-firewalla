@@ -3,7 +3,7 @@
 # install_and_enforce_ntpd-rs.sh
 #
 # Installs ntpd-rs 1.x on a Firewalla, syncs it to the NTS servers listed in
-# /etc/ntpd-rs.env, serves NTP on every LAN interface and transparently
+# ~/.firewalla/config/ntpd-rs.env, serves NTP on every LAN interface and transparently
 # intercepts LAN NTP traffic (UDP 123, IPv4 and IPv6) to that local server.
 #
 # Meant to live in /home/pi/.firewalla/config/post_main.d/. Firewalla runs that
@@ -12,7 +12,7 @@
 #
 # Modes:
 #   (default)          install/upgrade if needed, apply config, enforce rules
-#   --update-config    re-apply /etc/ntpd-rs.env without touching the package
+#   --update-config    re-apply ntpd-rs.env without touching the package
 #   --rollback         undo everything and hand time sync back to the OS
 # =============================================================================
 set -euo pipefail
@@ -25,8 +25,15 @@ fi
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
 
-ENV_FILE="/etc/ntpd-rs.env"
-LEGACY_URL_FILE="/etc/ntpd-rs-url.conf"
+# Firewalla reverts changes to the base OS (including /etc) at every reboot;
+# only /home/pi and packages installed via apt-get.sh persist. Anything the
+# script must still have at boot therefore lives under CONFIG_HOME.
+CONFIG_HOME="/home/pi/.firewalla/config"
+ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
+LEGACY_ENV_FILE="/etc/ntpd-rs.env"
+LEGACY_URL_FILE="${CONFIG_HOME}/ntpd-rs-url.conf"
+LEGACY_ETC_URL_FILE="/etc/ntpd-rs-url.conf"
+INSTALLED_URL_FILE="${CONFIG_HOME}/ntpd-rs-installed-url"
 LEGACY_IFACE_FILE="/etc/ntpd-rs-interface.conf"
 HOSTS_FILE="/etc/hosts"
 NTPD_CONFIG_DIR="/etc/ntpd-rs"
@@ -35,13 +42,12 @@ APT_PIN_FILE="/etc/apt/preferences.d/block-ntp"
 SYSTEMD_DIR="/etc/systemd/system"
 STATE_DIR="/var/lib/ntpd-rs"
 RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
-INSTALLED_URL_FILE="${STATE_DIR}/installed_url"
 LEGACY_HEALTH_FILE="${STATE_DIR}/last_health"
 LOCK_FILE="${STATE_DIR}/installer.lock"
 LOG_DIR="/log"
 LOG_FILE="${LOG_DIR}/ntpd-rs-installer.log"
 LEGACY_DEB_FILE="${LOG_DIR}/ntpd-rs_latest.deb"
-POST_MAIN_DIR="/home/pi/.firewalla/config/post_main.d"
+POST_MAIN_DIR="${CONFIG_HOME}/post_main.d"
 APT_GET_WRAPPER="/home/pi/firewalla/scripts/apt-get.sh"
 TMP_BASE="/tmp"
 
@@ -174,6 +180,10 @@ ntp_ctl_bin() {
 
 # ─────────────────── ENV FILE ──────────────────────
 load_env() {
+    if [ ! -f "$ENV_FILE" ] && [ -f "$LEGACY_ENV_FILE" ]; then
+        log "WARNING: using $LEGACY_ENV_FILE, which Firewalla deletes at reboot. Move it: sudo mv $LEGACY_ENV_FILE $ENV_FILE"
+        ENV_FILE="$LEGACY_ENV_FILE"
+    fi
     [ -f "$ENV_FILE" ] || die "$ENV_FILE not found. Download ntpd-rs.env from the repo to $ENV_FILE first."
 
     local owner perms
@@ -320,7 +330,7 @@ official_package_url() {
 }
 
 # Precedence: command-line URL > NTPD_RS_DEB_URL > NTPD_RS_VERSION >
-# legacy /etc/ntpd-rs-url.conf (old installs) > built-in default version.
+# legacy ntpd-rs-url.conf (old installs) > built-in default version.
 resolve_package_url() {
     local cli_url="$1"
     if [ -n "$cli_url" ]; then
@@ -332,6 +342,9 @@ resolve_package_url() {
     elif [ -s "$LEGACY_URL_FILE" ]; then
         log "Using legacy $LEGACY_URL_FILE; set NTPD_RS_VERSION in $ENV_FILE instead."
         head -n1 "$LEGACY_URL_FILE"
+    elif [ -s "$LEGACY_ETC_URL_FILE" ]; then
+        log "Using legacy $LEGACY_ETC_URL_FILE; set NTPD_RS_VERSION in $ENV_FILE instead."
+        head -n1 "$LEGACY_ETC_URL_FILE"
     else
         official_package_url "$DEFAULT_NTPD_RS_VERSION"
     fi
