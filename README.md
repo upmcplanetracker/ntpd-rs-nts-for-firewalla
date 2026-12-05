@@ -78,6 +78,8 @@ The script will:
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running.
 
+When you run the script by hand, it waits (up to 2 minutes) for ntpd-rs to synchronize before printing `ntp-ctl status`, so you see real sources instead of an all-zero, stratum-16 snapshot. Boot-time runs from `post_main.d` don't wait.
+
 * * *
 
 Configuration (`ntpd-rs.env`)
@@ -328,7 +330,7 @@ Technical Details & Caveats
 
 ### Competing Services Neutralization
 
-Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, purges `chrony`, `ntp`, `ntpdate` and `ntpsec` if present, and places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
+Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
 
 ### Hosts File Fix
 

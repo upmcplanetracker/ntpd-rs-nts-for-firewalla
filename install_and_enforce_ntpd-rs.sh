@@ -64,6 +64,9 @@ UPSTREAM_RELEASES="https://github.com/pendulum-project/ntpd-rs/releases/download
 MAX_RESTARTS=3
 # Stratum 16 right after a (re)start is normal; only call it a failure after this long.
 SYNC_GRACE_SECONDS=900
+# Interactive runs only: how long to wait for the first sync before printing status.
+STATUS_WAIT_SECONDS=120
+STATUS_POLL_SECONDS=5
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -296,20 +299,43 @@ Pin-Priority: -1
 EOF
     write_if_changed "$APT_PIN_FILE" "${WORK_DIR}/block-ntp" 644
 
-    local svc pkg state
+    # Masking (plus the apt pin above) is what actually keeps these services
+    # off; purging below is cleanup on top of it.
+    local svc pkg
     for svc in "${COMPETING_SERVICES[@]}"; do
         $SYSTEMCTL stop "${svc}.service" 2>/dev/null || true
         $SYSTEMCTL disable "${svc}.service" 2>/dev/null || true
         $SYSTEMCTL mask "${svc}.service" 2>/dev/null || true
     done
 
+    # Only packages that are really installed: leftover config files
+    # ("rc" state) can't run anything. One call for all of them, because
+    # Firewalla's apt-get.sh runs `apt-get update` on every invocation.
+    local -a to_purge=()
     for pkg in "${PURGE_PACKAGES[@]}"; do
-        state="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || true)"
-        if [[ "$state" == *" installed" ]] || [[ "$state" == *"config-files"* ]]; then
-            log "Purging $pkg..."
-            run_apt purge -y "$pkg" || log "WARNING: failed to purge $pkg."
+        if pkg_present "$pkg"; then
+            to_purge+=("$pkg")
         fi
     done
+    [ "${#to_purge[@]}" -gt 0 ] || return 0
+
+    log "Purging: ${to_purge[*]}..."
+    # apt-get.sh can exit non-zero even when apt succeeded, so judge the
+    # result by what dpkg reports afterwards, not by the exit code.
+    run_apt purge -y "${to_purge[@]}" || true
+    for pkg in "${to_purge[@]}"; do
+        if pkg_present "$pkg"; then
+            log "WARNING: $pkg is still installed (its service stays masked and apt-pinned)."
+        else
+            log "Purged $pkg."
+        fi
+    done
+}
+
+# True if a package's files are on disk (installed, or marked for removal but
+# not yet removed). Packages with only leftover config files don't count.
+pkg_present() {
+    [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" == *" installed" ]]
 }
 
 run_apt() {
@@ -409,7 +435,7 @@ verify_package() {
 
 # Downloads, verifies and installs. Returns non-zero (never exits) on failure.
 install_package() {
-    local url="$1" deb attempt
+    local url="$1" deb attempt want_version
     ensure_work_dir
     deb="${WORK_DIR}/$(basename "$url")"
 
@@ -418,12 +444,16 @@ install_package() {
     chmod 644 "$deb"
     verify_package "$deb" "$url" || return 1
 
+    want_version="$(dpkg-deb -f "$deb" Version)"
     for attempt in 1 2 3; do
         log "Install attempt ${attempt}/3..."
-        if run_apt -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold \
-                --allow-downgrades install "$deb"; then
+        # apt-get.sh can exit non-zero even when apt succeeded, so judge the
+        # result by what dpkg reports afterwards, not by the exit code.
+        run_apt -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold \
+            --allow-downgrades install "$deb" || true
+        if package_installed && [ "$(installed_version)" = "$want_version" ]; then
             echo "$url" > "$INSTALLED_URL_FILE"
-            log "ntpd-rs $(installed_version) installed."
+            log "ntpd-rs ${want_version} installed."
             return 0
         fi
         [ "$attempt" -lt 3 ] && sleep 10
@@ -672,6 +702,26 @@ run_health_check() {
     restart_unhealthy_service
 }
 
+# Interactive runs only. Right after a (re)start ntpd-rs reports stratum 16 with
+# no sources for a while, so wait until it has synchronized (or give up after
+# STATUS_WAIT_SECONDS) before printing the status.
+wait_for_sync() {
+    local waited=0 stratum
+    while [ "$waited" -lt "$STATUS_WAIT_SECONDS" ]; do
+        stratum="$(current_stratum)"
+        if [[ "$stratum" =~ ^[0-9]+$ ]] && [ "$stratum" -lt 16 ]; then
+            log "Synchronized (stratum ${stratum}) after ${waited}s."
+            return 0
+        fi
+        if [ "$waited" -eq 0 ]; then
+            log "Waiting up to ${STATUS_WAIT_SECONDS}s for ntpd-rs to synchronize..."
+        fi
+        sleep "$STATUS_POLL_SECONDS"
+        waited=$(( waited + STATUS_POLL_SECONDS ))
+    done
+    log "Not synchronized yet after ${STATUS_WAIT_SECONDS}s; this can be normal. Re-check with: sudo ntp-ctl status"
+}
+
 show_status() {
     local ctl
     ctl="$(ntp_ctl_bin)"
@@ -717,6 +767,7 @@ mode_enforce() {
     neutralize_conflicts
     apply_and_enforce
     if [ "$INTERACTIVE" -eq 1 ]; then
+        wait_for_sync
         show_status
     fi
     log "Done."
