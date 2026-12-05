@@ -54,14 +54,16 @@ Place the script in Firewalla's `post_main.d` hook directory. This is the native
     sudo wget https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/install_and_enforce_ntpd-rs.sh
     sudo chmod +x ./install_and_enforce_ntpd-rs.sh
 
-    sudo wget -O /etc/ntpd-rs.env https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env
-    sudo chmod 644 /etc/ntpd-rs.env
+    sudo wget -O /home/pi/.firewalla/config/ntpd-rs.env https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env
+    sudo chmod 644 /home/pi/.firewalla/config/ntpd-rs.env
 
     sudo ./install_and_enforce_ntpd-rs.sh
 
-No package URL is needed: the script downloads the ntpd-rs release named by `NTPD_RS_VERSION` in `/etc/ntpd-rs.env` (1.9.0 by default) for your box's architecture (`amd64` on the Gold series, `arm64` on Purple / Gold SE), and checks it against the release's published `SHA256SUMS`. To install your own build instead, set `NTPD_RS_DEB_URL` (and `NTPD_RS_DEB_SHA256`) in the env file, or pass an `https://` URL on the command line for a one-off run.
+No package URL is needed: the script downloads the ntpd-rs release named by `NTPD_RS_VERSION` in `/home/pi/.firewalla/config/ntpd-rs.env` (1.9.0 by default) for your box's architecture (`amd64` on the Gold series, `arm64` on Purple / Gold SE), and checks it against the release's published `SHA256SUMS`. To install your own build instead, set `NTPD_RS_DEB_URL` (and `NTPD_RS_DEB_SHA256`) in the env file, or pass an `https://` URL on the command line for a one-off run.
 
-The **`/etc/ntpd-rs.env`** file holds the editable NTS server list, observation socket path, and package settings -- see [Configuration](#configuration-etcntpd-rsenv) below. The script will refuse to run if this file is missing, not owned by root, or group/world-writable, so grab it **before** running the installer.
+The **`/home/pi/.firewalla/config/ntpd-rs.env`** file holds the editable NTS server list, observation socket path, and package settings -- see [Configuration](#configuration-ntpd-rsenv) below. The script will refuse to run if this file is missing, not owned by root, or group/world-writable, so grab it **before** running the installer.
+
+> **Why not `/etc`?** Firewalla locks its base OS: changes outside `/home/pi` (including everything under `/etc`) are reverted at every reboot, and only packages installed through Firewalla's `apt-get.sh` persist. That's why the env file lives in `~/.firewalla/config`, and why the script regenerates `ntp.toml`, the `/etc/hosts` block, the apt pin and the service masks on every run.
 
 The script will:
 
@@ -69,19 +71,19 @@ The script will:
 *   **Auto detect** each LAN interface's IPv4 addresses and its IPv6 ULA (or, if none, global) address, and configure them as listen addresses in `/etc/ntpd-rs/ntp.toml`. The generated config is checked with `ntp-ctl validate` before it is installed.
 *   **Install** `ntpd-rs` 1.x from the official pre-built `.deb`, checksum-verified. If a later download fails (for example, the WAN isn't up yet at boot), the already-installed version is kept and enforcement continues.
 *   **Mask & Lock** competing NTP services (`chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) via an apt preferences pin, once ntpd-rs is installed.
-*   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/etc/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
+*   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/home/pi/.firewalla/config/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
 *   **Apply** `iptables` and `ip6tables` redirect rules in a dedicated `NTPD_RS_INTERCEPT` nat chain, rebuilt on every run, so NTP traffic on all LAN interfaces reaches the local ntpd-rs.
 *   **Add** a systemd override so ntpd-rs restarts automatically if it crashes (the upstream unit ships with `Restart=no`).
-*   **Use** seven working (as of July 2026) NTS servers, defined in `/etc/ntpd-rs.env`.
+*   **Use** seven working (as of July 2026) NTS servers, defined in `/home/pi/.firewalla/config/ntpd-rs.env`.
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running.
 
 * * *
 
-Configuration (`/etc/ntpd-rs.env`)
------------------------------------
+Configuration (`ntpd-rs.env`)
+-----------------------------
 
-All editable settings live in **`/etc/ntpd-rs.env`**, not in the script itself. You never need to open `install_and_enforce_ntpd-rs.sh` to change servers.
+All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not in the script itself. You never need to open `install_and_enforce_ntpd-rs.sh` to change servers.
 
     NTPD_RS_NTS_SERVERS=(
       "time.cloudflare.com:162.159.200.1"
@@ -115,7 +117,7 @@ Package settings (`NTPD_RS_VERSION`, `NTPD_RS_DEB_URL`, `NTPD_RS_DEB_SHA256`) ar
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
 
-> **Upgrading from an older version of this script?** Older env files don't have the package variables. That's fine: the script falls back to the URL saved in `/etc/ntpd-rs-url.conf` by earlier versions. Add `NTPD_RS_VERSION="1.9.0"` to your env file to switch to the new mechanism. Old intercept rules added directly to `PREROUTING` are cleaned up automatically on the first run.
+> **Upgrading from an older version of this script?** Older env files don't have the package variables. That's fine: the script falls back to the URL saved in `ntpd-rs-url.conf` by earlier versions. If your env file is still at `/etc/ntpd-rs.env`, the script uses it with a warning -- move it to `~/.firewalla/config/ntpd-rs.env`, since `/etc` is wiped at reboot. Add `NTPD_RS_VERSION="1.9.0"` to your env file to switch to the new mechanism. Old intercept rules added directly to `PREROUTING` are cleaned up automatically on the first run.
 
 * * *
 
@@ -281,7 +283,7 @@ In the `ntp-ctl status` output, each source shows an **NTS cookies** line. `8/8 
 
 ### Q: I changed the server list, but the new servers don't work.
 
-*   Did you edit `/etc/ntpd-rs.env` (not the script)? That's the only place the server list lives -- see [Configuration](#configuration-etcntpd-rsenv).
+*   Did you edit `/home/pi/.firewalla/config/ntpd-rs.env` (not the script)? That's the only place the server list lives -- see [Configuration](#configuration-ntpd-rsenv).
 *   Did you use the `hostname:ip` format for each entry?
 *   After editing, apply the change: `sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config`
 *   Verify the server actually supports NTS. Check the community list at [https://github.com/jauderho/nts-servers](https://github.com/jauderho/nts-servers).
@@ -317,7 +319,7 @@ The script lives in **/home/pi/.firewalla/config/post_main.d/**, Firewalla's nat
 
 The script does **not** run on a timer. Between runs, the systemd override (`Restart=on-failure`) restarts ntpd-rs if it crashes.
 
-To upgrade ntpd-rs, change `NTPD_RS_VERSION` in `/etc/ntpd-rs.env` (1.x only) and run the script once without arguments.
+To upgrade ntpd-rs, change `NTPD_RS_VERSION` in `/home/pi/.firewalla/config/ntpd-rs.env` (1.x only) and run the script once without arguments.
 
 * * *
 
@@ -330,7 +332,7 @@ Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`
 
 ### Hosts File Fix
 
-Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` user) from accessing local DNS early in boot. To bypass this, the script inserts a marked block in `/etc/hosts`, generated from the server list in `/etc/ntpd-rs.env`:
+Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` user) from accessing local DNS early in boot. To bypass this, the script inserts a marked block in `/etc/hosts`, generated from the server list in `/home/pi/.firewalla/config/ntpd-rs.env`:
 
     # BEGIN NTPD-RS HOSTS
     162.159.200.1    time.cloudflare.com
@@ -352,14 +354,14 @@ If a LAN interface has an IPv6 ULA (`fc00::/7`) or global address, ntpd-rs liste
 
 ### Why 7 Servers?
 
-The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **seven** servers that were consistently reachable and delivered correct time. We included all seven in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/etc/ntpd-rs.env` and running `--update-config`. The chosen servers are:
+The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **seven** servers that were consistently reachable and delivered correct time. We included all seven in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/home/pi/.firewalla/config/ntpd-rs.env` and running `--update-config`. The chosen servers are:
 
 *   **Cloudflare** -- Global anycast, highly reliable.
 *   **TimeNL** -- Run by SIDN Labs (the operator of the `.nl` domain), stable European time.
 *   **System76** (Ohio & Brazil) -- US and South American redundancy.
 *   **Cincura.net, TeamBelgium, Web-Clock.ca** -- Community-maintained, geographically diverse.
 
-**Limitation:** If any of these IPs change (rare), you'll need to update them in `/etc/ntpd-rs.env` and re-run with `--update-config`.
+**Limitation:** If any of these IPs change (rare), you'll need to update them in `/home/pi/.firewalla/config/ntpd-rs.env` and re-run with `--update-config`.
 
 ### Auto Detection of Interfaces & IPs
 
@@ -367,11 +369,11 @@ The script automatically discovers your LAN bridges (or physical interfaces) and
 
 ### Customizing Your Time Servers
 
-To add or remove servers, edit **`/etc/ntpd-rs.env`** (see [Configuration](#configuration-etcntpd-rsenv) above) -- not the script -- then run:
+To add or remove servers, edit **`/home/pi/.firewalla/config/ntpd-rs.env`** (see [Configuration](#configuration-ntpd-rsenv) above) -- not the script -- then run:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config
 
-This regenerates the `/etc/hosts` block, `ntp.toml` and the intercept rules from `/etc/ntpd-rs.env` and restarts ntpd-rs in seconds if anything changed. It does not re-download or reinstall the `ntpd-rs` package.
+This regenerates the `/etc/hosts` block, `ntp.toml` and the intercept rules from `/home/pi/.firewalla/config/ntpd-rs.env` and restarts ntpd-rs in seconds if anything changed. It does not re-download or reinstall the `ntpd-rs` package.
 
 * * *
 
@@ -410,7 +412,10 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
                 /var/lib/ntpd-rs \
                 /etc/systemd/system/ntpd-rs.service.d \
                 /etc/systemd/system/ntpd-rsd.service.d
-    sudo rm -f /etc/ntpd-rs.env \
+    sudo rm -f /home/pi/.firewalla/config/ntpd-rs.env \
+               /home/pi/.firewalla/config/ntpd-rs-url.conf \
+               /home/pi/.firewalla/config/ntpd-rs-installed-url \
+               /etc/ntpd-rs.env \
                /etc/ntpd-rs-url.conf \
                /etc/ntpd-rs-interface.conf \
                /log/ntpd-rs-installer.log \
@@ -423,7 +428,7 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
 
 No reboot is needed: the rollback removes the intercept rules immediately.
 
-Note: this removes `/etc/ntpd-rs.env` along with everything else. If you've customized your server list and might reinstall later, back that file up first: `sudo cp /etc/ntpd-rs.env ~/ntpd-rs.env.bak`.
+Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` along with everything else. If you've customized your server list and might reinstall later, back that file up first: `sudo cp /home/pi/.firewalla/config/ntpd-rs.env ~/ntpd-rs.env.bak`.
 
 * * *
 
