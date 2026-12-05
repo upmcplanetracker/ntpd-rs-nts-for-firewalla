@@ -67,6 +67,10 @@ SYNC_GRACE_SECONDS=900
 # Interactive runs only: how long to wait for the first sync before printing status.
 STATUS_WAIT_SECONDS=120
 STATUS_POLL_SECONDS=5
+# --verify-sources: per-connection timeout and the exit code for "problems found".
+VERIFY_TIMEOUT=8
+NTS_KE_PORT=4460
+EXIT_SOURCES_NEED_FIX=3
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -103,7 +107,7 @@ cleanup() {
     if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf -- "$WORK_DIR"
     fi
-    if [ "$exit_code" -ne 0 ]; then
+    if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne "$EXIT_SOURCES_NEED_FIX" ]; then
         log "Script exited with error code ${exit_code}."
     fi
 }
@@ -113,13 +117,20 @@ trap 'exit 143' TERM
 
 usage() {
     cat <<EOF
-Usage: sudo ${SCRIPT_PATH} [--update-config | --rollback] [https-url-to-ntpd-rs-deb]
+Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollback] [https-url-to-ntpd-rs-deb]
 
   (no options)      Install ntpd-rs if needed, apply ${ENV_FILE}, enforce NTP intercept.
                     The package comes from NTPD_RS_VERSION / NTPD_RS_DEB_URL in ${ENV_FILE};
                     a URL given on the command line overrides it for this run only.
   --update-config   Re-apply ${ENV_FILE} (hosts pins, ntp.toml, intercept rules) without
                     touching the installed package; restarts ntpd-rs only if something changed.
+  --verify-sources  Check every NTS server in ${ENV_FILE}: look up its name via
+                    NTPD_RS_VERIFY_RESOLVER and test an NTS key exchange (TLS + ntske/1, certificate
+                    valid for the name) on the pinned IP. Reports OK / STALE / DEAD; exits ${EXIT_SOURCES_NEED_FIX}
+                    if anything needs fixing. Changes nothing.
+  --verify-sources --fix
+                    Same check, then back up ${ENV_FILE}, replace stale IPs, comment out
+                    dead servers, and apply the result (like --update-config).
   --rollback        Emergency revert: stop ntpd-rs, remove intercept rules, hosts pins and
                     apt pin, restore systemd-timesyncd, and disable this script in post_main.d.
   -h, --help        Show this help.
@@ -223,6 +234,9 @@ load_env() {
     : "${NTPD_RS_VERSION:=}"
     : "${NTPD_RS_DEB_URL:=}"
     : "${NTPD_RS_DEB_SHA256:=}"
+    : "${NTPD_RS_VERIFY_RESOLVER:=1.1.1.1}"
+    [[ "$NTPD_RS_VERIFY_RESOLVER" =~ ^[0-9A-Fa-f.:]+$ ]] \
+        || die "NTPD_RS_VERIFY_RESOLVER must be an IP address (got '$NTPD_RS_VERIFY_RESOLVER')."
     if [ -n "$NTPD_RS_DEB_SHA256" ] && [[ ! "$NTPD_RS_DEB_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
         die "NTPD_RS_DEB_SHA256 is not a 64-character hex SHA256."
     fi
@@ -732,6 +746,173 @@ show_status() {
     fi
 }
 
+# ─────────────────── NTS SERVER CHECK ──────────────────────
+PROBE_REASON=""     # set by nts_ke_probe on failure
+VERIFY_ACTIONS=()   # "replace|host|old_ip|new_ip" or "disable|host|ip|reason"
+VERIFY_USABLE=0     # servers that work as-is or after an IP replacement
+
+# NTS key exchange on ip:4460 with the hostname as SNI. Passes only if the
+# certificate verifies for that hostname AND the server agrees to ntske/1 --
+# a plain TLS endpoint (or the wrong host) is not enough. Sets PROBE_REASON.
+nts_ke_probe() {
+    local ip="$1" host="$2" target out
+    if [[ "$ip" == *:* ]]; then
+        target="[${ip}]:${NTS_KE_PORT}"
+    else
+        target="${ip}:${NTS_KE_PORT}"
+    fi
+    out="$(timeout "$VERIFY_TIMEOUT" openssl s_client -connect "$target" -servername "$host" \
+            -verify_hostname "$host" -alpn ntske/1 </dev/null 2>&1 || true)"
+    if grep -q '^ALPN protocol: ntske/1$' <<<"$out" && grep -q 'Verify return code: 0 (ok)' <<<"$out"; then
+        PROBE_REASON=""
+        return 0
+    fi
+    if grep -qE 'Verify return code: [1-9]' <<<"$out"; then
+        PROBE_REASON="certificate not valid for ${host} ($(grep -oE 'Verify return code: [0-9]+ \([^)]*\)' <<<"$out" | head -n1 | sed -E 's/.*\((.*)\)$/\1/'))"
+    elif grep -q 'No ALPN negotiated' <<<"$out"; then
+        PROBE_REASON="TLS answers on ${NTS_KE_PORT} but it is not NTS-KE"
+    elif grep -qiE 'refused' <<<"$out"; then
+        PROBE_REASON="connection refused on ${NTS_KE_PORT}"
+    else
+        PROBE_REASON="no response on ${NTS_KE_PORT}"
+    fi
+    return 1
+}
+
+# Current A/AAAA addresses for a name from NTPD_RS_VERIFY_RESOLVER (one per line).
+# Asking a public resolver directly bypasses this box's DNS, which would just
+# return the /etc/hosts pins.
+resolve_host() {
+    local host="$1" type
+    command -v dig &>/dev/null || return 0
+    for type in A AAAA; do
+        dig +short +time=3 +tries=1 "$host" "$type" "@${NTPD_RS_VERIFY_RESOLVER}" 2>/dev/null \
+            | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$|^[0-9A-Fa-f:]+:[0-9A-Fa-f:]*$' || true
+    done
+}
+
+# Checks every server. Fills VERIFY_ACTIONS / VERIFY_USABLE.
+# Returns 0 if all are fine, EXIT_SOURCES_NEED_FIX if any is stale or dead,
+# 2 if the check can't run (openssl missing).
+verify_sources() {
+    local entry host ip addr found note
+    local -a dns_ips
+    VERIFY_ACTIONS=()
+    VERIFY_USABLE=0
+    if ! command -v openssl &>/dev/null; then
+        log "Cannot check NTS servers: openssl is not installed."
+        return 2
+    fi
+    command -v dig &>/dev/null \
+        || log "NOTE: dig not found; only the pinned IPs are tested, stale IPs can't be replaced."
+
+    log "Checking ${#NTPD_RS_NTS_SERVERS[@]} NTS servers (DNS via ${NTPD_RS_VERIFY_RESOLVER}, NTS-KE on port ${NTS_KE_PORT})..."
+    for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
+        host="${entry%%:*}"
+        ip="${entry#*:}"
+        mapfile -t dns_ips < <(resolve_host "$host")
+
+        if nts_ke_probe "$ip" "$host"; then
+            VERIFY_USABLE=$((VERIFY_USABLE + 1))
+            note=""
+            if [ "${#dns_ips[@]}" -gt 0 ] && [[ " ${dns_ips[*]} " != *" ${ip} "* ]]; then
+                note=" (works; DNS now lists ${dns_ips[*]})"
+            fi
+            log "  OK     ${host} ${ip}${note}"
+            continue
+        fi
+
+        local pinned_reason="$PROBE_REASON"
+        found=""
+        for addr in "${dns_ips[@]}"; do
+            [ "$addr" = "$ip" ] && continue
+            if nts_ke_probe "$addr" "$host"; then
+                found="$addr"
+                break
+            fi
+        done
+
+        if [ -n "$found" ]; then
+            VERIFY_USABLE=$((VERIFY_USABLE + 1))
+            VERIFY_ACTIONS+=("replace|${host}|${ip}|${found}")
+            log "  STALE  ${host} ${ip} -> ${found} (pinned IP: ${pinned_reason})"
+        else
+            if [ "${#dns_ips[@]}" -eq 0 ]; then
+                pinned_reason="${pinned_reason}; name does not resolve"
+            elif [ "${#dns_ips[@]}" -gt 1 ] || [ "${dns_ips[0]}" != "$ip" ]; then
+                pinned_reason="${pinned_reason}; DNS addresses ${dns_ips[*]} fail too"
+            fi
+            VERIFY_ACTIONS+=("disable|${host}|${ip}|${pinned_reason}")
+            log "  DEAD   ${host} ${ip} (${pinned_reason})"
+        fi
+    done
+
+    if [ "${#VERIFY_ACTIONS[@]}" -eq 0 ]; then
+        log "All ${#NTPD_RS_NTS_SERVERS[@]} NTS servers are OK."
+        return 0
+    fi
+    log "${#VERIFY_ACTIONS[@]} of ${#NTPD_RS_NTS_SERVERS[@]} NTS servers need attention; ${VERIFY_USABLE} usable."
+    return "$EXIT_SOURCES_NEED_FIX"
+}
+
+# Rewrites ENV_FILE from VERIFY_ACTIONS: stale IPs are replaced, dead entries
+# are commented out with a dated reason. Lines are matched by their exact
+# "hostname:ip" token, so the rest of the file is left exactly as it was.
+apply_source_fixes() {
+    local action kind host old new tmp backup mode today
+    if [ "$VERIFY_USABLE" -eq 0 ]; then
+        die "Every NTS server failed the check -- that looks like a network or DNS problem, not dead servers. ${ENV_FILE} was not changed."
+    fi
+    ensure_work_dir
+    tmp="${WORK_DIR}/ntpd-rs.env.new"
+    cp "$ENV_FILE" "$tmp"
+    today="$(date +%F)"
+
+    for action in "${VERIFY_ACTIONS[@]}"; do
+        IFS='|' read -r kind host old new <<<"$action"
+        awk -v tok="${host}:${old}" -v kind="$kind" -v repl="${host}:${new}" \
+            -v note="disabled ${today} by --verify-sources: ${new}" '
+            function has_tok(s, t,   i, a, b) {
+                i = index(s, t)
+                if (!i) return 0
+                a = (i == 1) ? "" : substr(s, i - 1, 1)
+                b = substr(s, i + length(t), 1)
+                return (a == "" || a ~ /["'"'"' (]/) && (b == "" || b ~ /["'"'"' )]/)
+            }
+            !done && $0 !~ /^[[:space:]]*#/ && has_tok($0, tok) {
+                if (kind == "replace") {
+                    i = index($0, tok)
+                    $0 = substr($0, 1, i - 1) repl substr($0, i + length(tok))
+                } else {
+                    match($0, /^[[:space:]]*/)
+                    $0 = substr($0, 1, RLENGTH) "# " substr($0, RLENGTH + 1) "  # " note
+                }
+                done = 1
+            }
+            { print }
+        ' "$tmp" > "${tmp}.next"
+        mv "${tmp}.next" "$tmp"
+    done
+
+    if cmp -s "$tmp" "$ENV_FILE"; then
+        log "No matching entries found to change in ${ENV_FILE}; edit it by hand."
+        return 0
+    fi
+    backup="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$ENV_FILE" "$backup"
+    mode="$(stat -c '%a' "$ENV_FILE")"
+    write_if_changed "$ENV_FILE" "$tmp" "$mode"
+    log "Updated ${ENV_FILE} (backup: ${backup}):"
+    for action in "${VERIFY_ACTIONS[@]}"; do
+        IFS='|' read -r kind host old new <<<"$action"
+        if [ "$kind" = "replace" ]; then
+            log "  replaced ${host} ${old} -> ${new}"
+        else
+            log "  commented out ${host} (${old})"
+        fi
+    done
+}
+
 # ─────────────────── MODES ──────────────────────
 # Shared by the default mode and --update-config.
 apply_and_enforce() {
@@ -769,10 +950,39 @@ mode_enforce() {
     neutralize_conflicts
     apply_and_enforce
     if [ "$INTERACTIVE" -eq 1 ]; then
+        # Warnings only: never rewrite the env file during an install.
+        local rc=0
+        verify_sources || rc=$?
+        if [ "$rc" -eq "$EXIT_SOURCES_NEED_FIX" ]; then
+            log "Review with --verify-sources; apply the fixes with --verify-sources --fix."
+        fi
         wait_for_sync
         show_status
     fi
     log "Done."
+}
+
+mode_verify_sources() {
+    local fix="$1" rc=0
+    load_env
+    verify_sources || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        2) exit 1 ;;
+    esac
+    if [ "$fix" -eq 0 ]; then
+        log "Nothing changed. Run with --verify-sources --fix to apply these fixes."
+        exit "$EXIT_SOURCES_NEED_FIX"
+    fi
+    apply_source_fixes
+    load_env
+    if package_installed; then
+        discover_network
+        apply_and_enforce
+        log "Applied the updated server list."
+    else
+        log "ntpd-rs is not installed yet; the new server list will be used by the next install run."
+    fi
 }
 
 mode_update_config() {
@@ -829,12 +1039,14 @@ mode_rollback() {
 }
 
 main() {
-    local mode="enforce" cli_url="" arg
+    local mode="enforce" cli_url="" fix=0 arg
     for arg in "$@"; do
         case "$arg" in
-            -h|--help)       usage; exit 0 ;;
-            --update-config) mode="update" ;;
-            --rollback)      mode="rollback" ;;
+            -h|--help)        usage; exit 0 ;;
+            --update-config)  mode="update" ;;
+            --verify-sources) mode="verify" ;;
+            --fix)            fix=1 ;;
+            --rollback)       mode="rollback" ;;
             -*)              usage >&2; die "Unknown option: $arg" ;;
             *)
                 [ -z "$cli_url" ] || die "Only one package URL may be given."
@@ -845,6 +1057,9 @@ main() {
     if [ "$mode" != "enforce" ] && [ -n "$cli_url" ]; then
         die "A package URL is only accepted in the default (install) mode."
     fi
+    if [ "$fix" -eq 1 ] && [ "$mode" != "verify" ]; then
+        die "--fix is only valid together with --verify-sources."
+    fi
 
     exec 9>"$LOCK_FILE"
     flock -w 300 9 || die "Another run of ${SCRIPT_NAME} is still active."
@@ -853,6 +1068,7 @@ main() {
     case "$mode" in
         enforce)  mode_enforce "$cli_url" ;;
         update)   mode_update_config ;;
+        verify)   mode_verify_sources "$fix" ;;
         rollback) mode_rollback ;;
     esac
 }

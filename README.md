@@ -78,7 +78,7 @@ The script will:
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running.
 
-When you run the script by hand, it waits (up to 2 minutes) for ntpd-rs to synchronize before printing `ntp-ctl status`, so you see real sources instead of an all-zero, stratum-16 snapshot. Boot-time runs from `post_main.d` don't wait.
+When you run the script by hand, it also checks every NTS server in the env file (see [Checking Your NTS Servers](#checking-your-nts-servers---verify-sources)) and prints warnings for any that are stale or dead, without changing anything. It then waits (up to 2 minutes) for ntpd-rs to synchronize before printing `ntp-ctl status`, so you see real sources instead of an all-zero, stratum-16 snapshot. Boot-time runs from `post_main.d` don't wait.
 
 * * *
 
@@ -105,6 +105,7 @@ All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not 
 *   Each server entry is `hostname:ip`. The hostname becomes the NTS source address in `ntp.toml`; the IP is pinned in `/etc/hosts` (see [Hosts File Fix](#hosts-file-fix)) so the handshake doesn't depend on local DNS being ready this early in boot.
 *   Add, remove, or edit entries as needed -- at least one server is required, or the script exits with an error. Entries must look like `hostname:ip`; anything else is rejected.
 *   `NTPD_RS_OBSERVATION_PATH` sets the `ntp-ctl` observation socket path (defaults to `/run/ntpd-rs/observe`; only change it if you have a specific reason to).
+*   `NTPD_RS_VERIFY_RESOLVER` is the DNS server `--verify-sources` asks for each hostname's current address (default `1.1.1.1`).
 *   `NTPD_RS_VERSION` picks the official ntpd-rs release (1.x only). `NTPD_RS_DEB_URL` overrides it with your own `https://` `.deb`; `NTPD_RS_DEB_SHA256` pins the exact package hash (needed to verify a custom URL). The file lists the v1.9.0 hashes for reference.
 *   Keep this file owned by `root:root` and not group/world-writable (`chmod 644` or `600`), since it's sourced directly into a root-running script. The script refuses to run otherwise.
 
@@ -119,6 +120,49 @@ Package settings (`NTPD_RS_VERSION`, `NTPD_RS_DEB_URL`, `NTPD_RS_DEB_SHA256`) ar
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
 
 > **Upgrading from an older version of this script?** Older env files don't have the package variables. That's fine: the script falls back to the URL saved in `ntpd-rs-url.conf` by earlier versions. If your env file is still at `/etc/ntpd-rs.env`, the script uses it with a warning -- move it to `~/.firewalla/config/ntpd-rs.env`, since `/etc` is wiped at reboot. Add `NTPD_RS_VERSION="1.9.0"` to your env file to switch to the new mechanism. Old intercept rules added directly to `PREROUTING` are cleaned up automatically on the first run.
+
+* * *
+
+Checking Your NTS Servers (`--verify-sources`)
+----------------------------------------------
+
+Public NTS servers move and disappear. To check the list in your env file:
+
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources
+
+For each `hostname:ip` entry the script:
+
+1.  looks up the hostname's current addresses by asking `NTPD_RS_VERIFY_RESOLVER` directly (the Firewalla's own DNS would just return the `/etc/hosts` pins), and
+2.  tests a real NTS key exchange on the pinned IP, port 4460: the TLS certificate must be valid **for that hostname**, and the server must agree to NTS-KE (`ntske/1`). An open port, a plain TLS server, or the wrong host doesn't pass. A ping wouldn't tell you any of this, since many NTS servers block ICMP.
+
+Each server is reported as:
+
+| Result | Meaning |
+|--------|---------|
+| `OK` | The pinned IP passes. If DNS also lists other addresses, they're shown as a note; nothing needs changing. |
+| `STALE` | The pinned IP fails, but one of the hostname's current addresses passes. The fix replaces the IP. |
+| `DEAD` | Neither the pinned IP nor any current address passes (or the name no longer resolves). The fix comments the line out. |
+
+Example:
+
+    Checking 6 NTS servers (DNS via 1.1.1.1, NTS-KE on port 4460)...
+      OK     time.cloudflare.com 162.159.200.1
+      STALE  ohio.time.system76.com 3.134.129.152 -> 3.134.200.200 (pinned IP: no response on 4460)
+      DEAD   time.example.net 203.0.113.7 (TLS answers on 4460 but it is not NTS-KE)
+    2 of 6 NTS servers need attention; 5 usable.
+    Nothing changed. Run with --verify-sources --fix to apply these fixes.
+
+On its own, `--verify-sources` changes nothing and exits with code `3` if anything needs attention (`0` if all are OK), so you can also use it from a script.
+
+To apply the fixes:
+
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources --fix
+
+This saves a backup next to the file (`ntpd-rs.env.bak-YYYYMMDD-HHMMSS`), replaces stale IPs, and comments out dead servers with a dated reason (for example `# "time.example.net:203.0.113.7"  # disabled 2026-12-05 by --verify-sources: TLS answers on 4460 but it is not NTS-KE`). To bring a server back, remove the `# ` in front of its line. The rest of the file is left exactly as it was. The new list is then applied like `--update-config`.
+
+If **every** server fails, `--fix` refuses to change anything: that almost always means the Firewalla's internet or DNS is down, not that all the servers died at once.
+
+The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings.
 
 * * *
 
@@ -250,7 +294,7 @@ Troubleshooting FAQ
 
 ### Q: One of my servers shows many missing polls or low NTS cookies. What does that mean?
 
-Missing polls and a drop in available cookies (e.g. `5/8` instead of `8/8`) usually indicate that the server is temporarily unreachable or the NTS key exchange is struggling. The daemon will keep retrying. If the problem persists, check DNS and network reachability.
+Missing polls and a drop in available cookies (e.g. `5/8` instead of `8/8`) usually indicate that the server is temporarily unreachable or the NTS key exchange is struggling. The daemon will keep retrying. If the problem persists, run `--verify-sources` to see whether the server has moved or stopped speaking NTS, and check DNS and network reachability.
 
 **Example of a struggling server** (from a previous test configuration -- _not_ part of the default servers anymore):
 
@@ -287,6 +331,7 @@ In the `ntp-ctl status` output, each source shows an **NTS cookies** line. `8/8 
 *   Did you edit `/home/pi/.firewalla/config/ntpd-rs.env` (not the script)? That's the only place the server list lives -- see [Configuration](#configuration-ntpd-rsenv).
 *   Did you use the `hostname:ip` format for each entry?
 *   After editing, apply the change: `sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config`
+*   Run `--verify-sources` to check that each server answers NTS on its pinned IP (see [Checking Your NTS Servers](#checking-your-nts-servers---verify-sources)).
 *   Verify the server actually supports NTS. Check the community list at [https://github.com/jauderho/nts-servers](https://github.com/jauderho/nts-servers).
 
 ### Q: The script says ntpd-rs failed health checks and it stopped restarting it.
@@ -361,7 +406,7 @@ The NTP community often recommends at least **four to five** NTS servers for rob
 *   **System76** (Ohio & Brazil) -- US and South American redundancy.
 *   **Cincura.net, TeamBelgium** -- Community-maintained, geographically diverse.
 
-**Limitation:** If any of these IPs change (rare), you'll need to update them in `/home/pi/.firewalla/config/ntpd-rs.env` and re-run with `--update-config`.
+**Limitation:** If any of these IPs change, `--verify-sources` reports them as `STALE`, and `--verify-sources --fix` updates them for you (see [Checking Your NTS Servers](#checking-your-nts-servers---verify-sources)).
 
 ### Auto Detection of Interfaces & IPs
 
