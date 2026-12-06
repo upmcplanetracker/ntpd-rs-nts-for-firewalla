@@ -96,6 +96,9 @@ All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not 
       "brazil.time.system76.com:18.228.202.30"
     )
 
+    NTPD_RS_NTS_POOLS=(
+    )
+
     NTPD_RS_OBSERVATION_PATH="/run/ntpd-rs/observe"
 
     NTPD_RS_VERSION="1.9.0"
@@ -103,13 +106,15 @@ All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not 
     NTPD_RS_DEB_SHA256=""
 
 *   Each server entry is `hostname:ip`. The hostname becomes the NTS source address in `ntp.toml`; the IP is pinned in `/etc/hosts` (see [Hosts File Fix](#hosts-file-fix)) so the handshake doesn't depend on local DNS being ready this early in boot.
-*   Add, remove, or edit entries as needed -- at least one server is required, or the script exits with an error. Entries must look like `hostname:ip`; anything else is rejected.
+*   A server entry can also be just `hostname`, with no IP. It is then **not** pinned and is resolved through normal DNS -- use this for names that hand out a different nearby server on each lookup (geo-DNS), such as `0.ke.sectime.org`, where pinning one address would defeat the point.
+*   `NTPD_RS_NTS_POOLS` lists NTS pools -- see [NTS Pools](#nts-pools-experimental) below. It's optional and empty by default.
+*   Add, remove, or edit entries as needed -- at least one server **or** pool is required, or the script exits with an error. Malformed entries are rejected.
 *   `NTPD_RS_OBSERVATION_PATH` sets the `ntp-ctl` observation socket path (defaults to `/run/ntpd-rs/observe`; only change it if you have a specific reason to).
 *   `NTPD_RS_VERIFY_RESOLVER` is the DNS server `--verify-sources` asks for each hostname's current address (default `1.1.1.1`).
 *   `NTPD_RS_VERSION` picks the official ntpd-rs release (1.x only). `NTPD_RS_DEB_URL` overrides it with your own `https://` `.deb`; `NTPD_RS_DEB_SHA256` pins the exact package hash (needed to verify a custom URL). The file lists the v1.9.0 hashes for reference.
 *   Keep this file owned by `root:root` and not group/world-writable (`chmod 644` or `600`), since it's sourced directly into a root-running script. The script refuses to run otherwise.
 
-After changing the server list or observation path, apply it with:
+After changing the server or pool lists or the observation path, apply it with:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config
 
@@ -119,6 +124,36 @@ Package settings (`NTPD_RS_VERSION`, `NTPD_RS_DEB_URL`, `NTPD_RS_DEB_SHA256`) ar
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
 
+### NTS Pools (experimental)
+
+An NTS pool is a single entry that gives ntpd-rs several NTS servers, the way `pool.ntp.org` does for plain NTP. [sectime.org](https://sectime.org/) (run by the Trifecta Tech Foundation, the ntpd-rs developers) is an experimental NTS pool; read its [terms](https://sectime.org/terms) before using it. Each entry is `address[:count[:srv|nosrv]]`:
+
+    NTPD_RS_NTS_POOLS=(
+      "srv.sectime.org.:4"
+    )
+
+| Field | Meaning |
+|-------|---------|
+| `address` | The pool name. A trailing `.` is allowed and recommended for SRV pools: it's fully qualified, so the resolver never appends a local search domain. |
+| `count` | How many servers to use from the pool, 1-16 (default `4`). Each counts as its own time source. |
+| `srv` (default) | Find servers through DNS SRV records at `_ntske._tcp.<address>`. The pool name itself needs no A/AAAA record -- `srv.sectime.org` not resolving is expected. |
+| `nosrv` | Connect to `<address>` itself as a pool key-exchange server instead. |
+
+That entry becomes:
+
+    [[source]]
+    mode = "nts-pool"
+    enable-srv-resolution = true
+    address = "srv.sectime.org."
+    count = 4
+
+Things to know:
+
+*   Needs ntpd-rs **1.8.0 or newer** (the default 1.9.0 is fine). On an older version `ntp-ctl validate` rejects the generated config and the script leaves the running config alone.
+*   **DNSSEC is required.** ntpd-rs only accepts the SRV answer if it validates with DNSSEC, and it asks the resolver in the Firewalla's own `/etc/resolv.conf`. If that resolver strips DNSSEC signatures, the pool silently finds no servers. `--verify-sources` checks exactly this (see below).
+*   Pool members are discovered at run time, so they are **never** pinned in `/etc/hosts`; pools depend on the Firewalla's DNS working. Keep a few pinned `NTPD_RS_NTS_SERVERS` alongside a pool so time sync doesn't hinge on DNS.
+*   `--verify-sources --fix` never edits pool entries; fix them by hand.
+
 > **Upgrading from an older version of this script?** Older env files don't have the package variables. That's fine: the script falls back to the URL saved in `ntpd-rs-url.conf` by earlier versions. If your env file is still at `/etc/ntpd-rs.env`, the script uses it with a warning -- move it to `~/.firewalla/config/ntpd-rs.env`, since `/etc` is wiped at reboot. Add `NTPD_RS_VERSION="1.9.0"` to your env file to switch to the new mechanism. Old intercept rules added directly to `PREROUTING` are cleaned up automatically on the first run.
 
 * * *
@@ -126,11 +161,11 @@ Package settings (`NTPD_RS_VERSION`, `NTPD_RS_DEB_URL`, `NTPD_RS_DEB_SHA256`) ar
 Checking Your NTS Servers (`--verify-sources`)
 ----------------------------------------------
 
-Public NTS servers move and disappear. To check the list in your env file:
+Public NTS servers move and disappear. To check the servers and pools in your env file:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources
 
-For each `hostname:ip` entry the script:
+For each `hostname:ip` server entry the script:
 
 1.  looks up the hostname's current addresses by asking `NTPD_RS_VERIFY_RESOLVER` directly (the Firewalla's own DNS would just return the `/etc/hosts` pins), and
 2.  tests a real NTS key exchange on the pinned IP, port 4460: the TLS certificate must be valid **for that hostname**, and the server must agree to NTS-KE (`ntske/1`). An open port, a plain TLS server, or the wrong host doesn't pass. A ping wouldn't tell you any of this, since many NTS servers block ICMP.
@@ -143,13 +178,24 @@ Each server is reported as:
 | `STALE` | The pinned IP fails, but one of the hostname's current addresses passes. The fix replaces the IP. |
 | `DEAD` | Neither the pinned IP nor any current address passes (or the name no longer resolves). The fix comments the line out. |
 
+Unpinned `hostname` entries are tested on the addresses DNS currently returns: `OK` if any of them passes, otherwise `DEAD`.
+
+For each pool the script:
+
+1.  looks up the `_ntske._tcp.<pool>` SRV records via `NTPD_RS_VERIFY_RESOLVER`,
+2.  asks the Firewalla's **own** resolver (the first `nameserver` in `/etc/resolv.conf`, which is what ntpd-rs uses) for the same records with DNSSEC, and checks that they come back signed (with an `RRSIG`), and
+3.  tests an NTS key exchange on up to 4 of the SRV targets, using each target's own name for the certificate check.
+
+A pool is `OK` only if at least one target passes **and** the local answer is signed; otherwise it is reported as `FAIL` with the reason. `nosrv` pools are tested like an unpinned server. Pools are never changed by `--fix`.
+
 Example:
 
-    Checking 6 NTS servers (DNS via 1.1.1.1, NTS-KE on port 4460)...
+    Checking 6 NTS servers and 1 NTS pool (DNS via 1.1.1.1, NTS-KE on port 4460)...
       OK     time.cloudflare.com 162.159.200.1
       STALE  ohio.time.system76.com 3.134.129.152 -> 3.134.200.200 (pinned IP: no response on 4460)
       DEAD   time.example.net 203.0.113.7 (TLS answers on 4460 but it is not NTS-KE)
-    2 of 6 NTS servers need attention; 5 usable.
+      OK     pool srv.sectime.org (SRV _ntske._tcp.srv.sectime.org): 12 SRV targets, 4 of 4 tested answer NTS-KE, DNSSEC-signed via 127.0.0.1
+    2 of 7 sources need attention; 6 usable.
     Nothing changed. Run with --verify-sources --fix to apply these fixes.
 
 On its own, `--verify-sources` changes nothing and exits with code `3` if anything needs attention (`0` if all are OK), so you can also use it from a script.
@@ -160,7 +206,7 @@ To apply the fixes:
 
 This saves a backup next to the file (`ntpd-rs.env.bak-YYYYMMDD-HHMMSS`), replaces stale IPs, and comments out dead servers with a dated reason (for example `# "time.example.net:203.0.113.7"  # disabled 2026-12-05 by --verify-sources: TLS answers on 4460 but it is not NTS-KE`). To bring a server back, remove the `# ` in front of its line. The rest of the file is left exactly as it was. The new list is then applied like `--update-config`.
 
-If **every** server fails, `--fix` refuses to change anything: that almost always means the Firewalla's internet or DNS is down, not that all the servers died at once.
+If **every** server and pool fails, `--fix` refuses to change anything: that almost always means the Firewalla's internet or DNS is down, not that all the servers died at once.
 
 The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings.
 
@@ -329,7 +375,7 @@ In the `ntp-ctl status` output, each source shows an **NTS cookies** line. `8/8 
 ### Q: I changed the server list, but the new servers don't work.
 
 *   Did you edit `/home/pi/.firewalla/config/ntpd-rs.env` (not the script)? That's the only place the server list lives -- see [Configuration](#configuration-ntpd-rsenv).
-*   Did you use the `hostname:ip` format for each entry?
+*   Did you use the `hostname:ip` (or `hostname`) format for each server entry, and `address[:count[:srv|nosrv]]` for pools?
 *   After editing, apply the change: `sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config`
 *   Run `--verify-sources` to check that each server answers NTS on its pinned IP (see [Checking Your NTS Servers](#checking-your-nts-servers---verify-sources)).
 *   Verify the server actually supports NTS. Check the community list at [https://github.com/jauderho/nts-servers](https://github.com/jauderho/nts-servers).
@@ -378,7 +424,7 @@ Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`
 
 ### Hosts File Fix
 
-Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` user) from accessing local DNS early in boot. To bypass this, the script inserts a marked block in `/etc/hosts`, generated from the server list in `/home/pi/.firewalla/config/ntpd-rs.env`:
+Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` user) from accessing local DNS early in boot. To bypass this, the script inserts a marked block in `/etc/hosts`, generated from the `hostname:ip` server entries in `/home/pi/.firewalla/config/ntpd-rs.env` (unpinned `hostname` entries and pools are left out):
 
     # BEGIN NTPD-RS HOSTS
     162.159.200.1    time.cloudflare.com
@@ -414,7 +460,7 @@ The script automatically discovers your LAN bridges (or physical interfaces) and
 
 ### Customizing Your Time Servers
 
-To add or remove servers, edit **`/home/pi/.firewalla/config/ntpd-rs.env`** (see [Configuration](#configuration-ntpd-rsenv) above) -- not the script -- then run:
+To add or remove servers or pools, edit **`/home/pi/.firewalla/config/ntpd-rs.env`** (see [Configuration](#configuration-ntpd-rsenv) above) -- not the script -- then run:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config
 

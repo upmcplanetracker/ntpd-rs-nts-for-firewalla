@@ -2,8 +2,8 @@
 # =============================================================================
 # install_and_enforce_ntpd-rs.sh
 #
-# Installs ntpd-rs 1.x on a Firewalla, syncs it to the NTS servers listed in
-# ~/.firewalla/config/ntpd-rs.env, serves NTP on every LAN interface and transparently
+# Installs ntpd-rs 1.x on a Firewalla, syncs it to the NTS servers and NTS pools
+# listed in ~/.firewalla/config/ntpd-rs.env, serves NTP on every LAN interface and transparently
 # intercepts LAN NTP traffic (UDP 123, IPv4 and IPv6) to that local server.
 #
 # Meant to live in /home/pi/.firewalla/config/post_main.d/. Firewalla runs that
@@ -71,6 +71,15 @@ STATUS_POLL_SECONDS=5
 VERIFY_TIMEOUT=8
 NTS_KE_PORT=4460
 EXIT_SOURCES_NEED_FIX=3
+# NTS pools: servers ntpd-rs keeps per pool when an entry gives no count (its
+# own default), the largest count accepted, and how many SRV targets
+# --verify-sources test-connects to per pool.
+DEFAULT_POOL_COUNT=4
+MAX_POOL_COUNT=16
+POOL_PROBE_LIMIT=4
+# Hostname as accepted in NTPD_RS_NTS_SERVERS / NTPD_RS_NTS_POOLS. These values
+# are written into ntp.toml and /etc/hosts, so they are kept strictly shaped.
+HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -124,13 +133,17 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
                     a URL given on the command line overrides it for this run only.
   --update-config   Re-apply ${ENV_FILE} (hosts pins, ntp.toml, intercept rules) without
                     touching the installed package; restarts ntpd-rs only if something changed.
-  --verify-sources  Check every NTS server in ${ENV_FILE}: look up its name via
+  --verify-sources  Check every NTS server and pool in ${ENV_FILE}: look up names via
                     NTPD_RS_VERIFY_RESOLVER and test an NTS key exchange (TLS + ntske/1, certificate
-                    valid for the name) on the pinned IP. Reports OK / STALE / DEAD; exits ${EXIT_SOURCES_NEED_FIX}
-                    if anything needs fixing. Changes nothing.
+                    valid for the name) on the pinned IP (or the DNS addresses if not pinned).
+                    Pools: check the _ntske._tcp SRV records, that this box's resolver returns them
+                    DNSSEC-signed, and test up to ${POOL_PROBE_LIMIT} SRV targets.
+                    Reports OK / STALE / DEAD / FAIL; exits ${EXIT_SOURCES_NEED_FIX} if anything needs
+                    fixing. Changes nothing.
   --verify-sources --fix
                     Same check, then back up ${ENV_FILE}, replace stale IPs, comment out
-                    dead servers, and apply the result (like --update-config).
+                    dead servers, and apply the result (like --update-config). Pools are
+                    never edited.
   --rollback        Emergency revert: stop ntpd-rs, remove intercept rules, hosts pins and
                     apt pin, restore systemd-timesyncd, and disable this script in post_main.d.
   -h, --help        Show this help.
@@ -193,6 +206,64 @@ ntp_ctl_bin() {
 }
 
 # ─────────────────── ENV FILE ──────────────────────
+# Makes sure the named variable is an indexed array: an unset one becomes an
+# empty array (so "${name[@]}" is safe under set -u); a plain string is refused,
+# because a missing "( )" would otherwise silently turn into a single entry.
+ensure_array_var() {
+    local name="$1" decl
+    if ! decl="$(declare -p "$name" 2>/dev/null)"; then
+        declare -ga "$name=()"
+        return 0
+    fi
+    [[ "$decl" == "declare -a"* ]] \
+        || die "$name in $ENV_FILE must be an array: $name=( \"...\" \"...\" )"
+}
+
+# Parses an NTPD_RS_NTS_SERVERS entry, "hostname:ip" or just "hostname".
+# Sets SERVER_HOST and SERVER_IP (empty when the entry has no pinned IP).
+# Returns 1 if the entry is malformed.
+parse_server_entry() {
+    local entry="$1"
+    SERVER_HOST="${entry%%:*}"
+    SERVER_IP=""
+    [[ "$entry" == *:* ]] && SERVER_IP="${entry#*:}"
+    [[ "$SERVER_HOST" =~ $HOSTNAME_RE ]] || return 1
+    if [[ "$entry" == *:* ]]; then
+        [[ "$SERVER_IP" =~ ^[0-9A-Fa-f.:]+$ ]] || return 1
+    fi
+    return 0
+}
+
+# Parses an NTPD_RS_NTS_POOLS entry, "address[:count[:srv|nosrv]]".
+# Sets POOL_ADDR, POOL_COUNT and POOL_SRV ("true"/"false", as written to
+# ntp.toml). The address may end in "." (a fully qualified name, so the
+# resolver never appends a search domain). Returns 1 if malformed.
+parse_pool_entry() {
+    local entry="$1" extra
+    IFS=':' read -r POOL_ADDR POOL_COUNT POOL_SRV extra <<<"$entry"
+    [ -z "$extra" ] || return 1
+    : "${POOL_COUNT:=$DEFAULT_POOL_COUNT}"
+    case "${POOL_SRV:-srv}" in
+        srv)   POOL_SRV="true" ;;
+        nosrv) POOL_SRV="false" ;;
+        *)     return 1 ;;
+    esac
+    [[ "${POOL_ADDR%.}" =~ $HOSTNAME_RE ]] || return 1
+    [[ "$POOL_COUNT" =~ ^[1-9][0-9]*$ ]] && [ "$POOL_COUNT" -le "$MAX_POOL_COUNT" ] || return 1
+    return 0
+}
+
+# Human summary of what the env file configures, e.g. "6 NTS servers and 1 NTS pool".
+sources_summary() {
+    local s="${#NTPD_RS_NTS_SERVERS[@]}" p="${#NTPD_RS_NTS_POOLS[@]}" out=""
+    [ "$s" -gt 0 ] && out="${s} NTS server$([ "$s" -eq 1 ] || echo s)"
+    if [ "$p" -gt 0 ]; then
+        [ -n "$out" ] && out="${out} and "
+        out="${out}${p} NTS pool$([ "$p" -eq 1 ] || echo s)"
+    fi
+    printf '%s' "$out"
+}
+
 load_env() {
     if [ ! -f "$ENV_FILE" ] && [ -f "$LEGACY_ENV_FILE" ]; then
         log "WARNING: using $LEGACY_ENV_FILE, which Firewalla deletes at reboot. Move it: sudo mv $LEGACY_ENV_FILE $ENV_FILE"
@@ -212,19 +283,21 @@ load_env() {
     # shellcheck source=ntpd-rs.env
     source "$ENV_FILE"
 
-    if ! declare -p NTPD_RS_NTS_SERVERS &>/dev/null || [ "${#NTPD_RS_NTS_SERVERS[@]}" -eq 0 ]; then
-        die "NTPD_RS_NTS_SERVERS is missing or empty in $ENV_FILE."
+    # Both lists are optional on their own, but together need at least one source.
+    ensure_array_var NTPD_RS_NTS_SERVERS
+    ensure_array_var NTPD_RS_NTS_POOLS
+    if [ "${#NTPD_RS_NTS_SERVERS[@]}" -eq 0 ] && [ "${#NTPD_RS_NTS_POOLS[@]}" -eq 0 ]; then
+        die "No time sources in $ENV_FILE: NTPD_RS_NTS_SERVERS and NTPD_RS_NTS_POOLS are both empty."
     fi
 
-    local entry host addr
+    local entry
     for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
-        host="${entry%%:*}"
-        addr="${entry#*:}"
-        # Values end up in ntp.toml and /etc/hosts, so keep them strictly shaped.
-        if [[ "$entry" != *:* ]] || [[ ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] \
-           || [[ ! "$addr" =~ ^[0-9A-Fa-f.:]+$ ]]; then
-            die "Malformed NTPD_RS_NTS_SERVERS entry '$entry' (expected hostname:ip)."
-        fi
+        parse_server_entry "$entry" \
+            || die "Malformed NTPD_RS_NTS_SERVERS entry '$entry' (expected hostname:ip or hostname)."
+    done
+    for entry in "${NTPD_RS_NTS_POOLS[@]}"; do
+        parse_pool_entry "$entry" \
+            || die "Malformed NTPD_RS_NTS_POOLS entry '$entry' (expected address[:count[:srv|nosrv]], count 1-${MAX_POOL_COUNT})."
     done
 
     : "${NTPD_RS_OBSERVATION_PATH:=/run/ntpd-rs/observe}"
@@ -513,8 +586,12 @@ apply_hosts_block() {
     {
         strip_hosts_block "$HOSTS_FILE"
         echo "$HOSTS_BEGIN"
+        # Only servers with a pinned IP. Unpinned servers and pools are left to
+        # DNS: pool members are discovered at run time and can't be pinned.
         for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
-            printf '%-16s %s\n' "${entry#*:}" "${entry%%:*}"
+            parse_server_entry "$entry"
+            [ -n "$SERVER_IP" ] || continue
+            printf '%-16s %s\n' "$SERVER_IP" "$SERVER_HOST"
         done
         echo "$HOSTS_END"
     } > "$tmp"
@@ -534,9 +611,21 @@ render_ntp_config() {
     echo "observation-path = \"${NTPD_RS_OBSERVATION_PATH}\""
     echo ""
     for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
+        parse_server_entry "$entry"
         echo "[[source]]"
         echo "mode = \"nts\""
-        echo "address = \"${entry%%:*}\""
+        echo "address = \"${SERVER_HOST}\""
+        echo ""
+    done
+    # Each pool counts as POOL_COUNT sources. With SRV resolution ntpd-rs looks
+    # up _ntske._tcp.<address> and only accepts DNSSEC-validated answers.
+    for entry in "${NTPD_RS_NTS_POOLS[@]}"; do
+        parse_pool_entry "$entry"
+        echo "[[source]]"
+        echo "mode = \"nts-pool\""
+        echo "enable-srv-resolution = ${POOL_SRV}"
+        echo "address = \"${POOL_ADDR}\""
+        echo "count = ${POOL_COUNT}"
         echo ""
     done
     echo "# Serve NTP on every LAN address that intercepted traffic is sent to."
@@ -560,6 +649,9 @@ apply_ntp_config() {
     ctl="$(ntp_ctl_bin)"
     if [ -n "$ctl" ] && ! "$ctl" validate --config "$tmp" >/dev/null 2>&1; then
         "$ctl" validate --config "$tmp" >&2 || true
+        if [ "${#NTPD_RS_NTS_POOLS[@]}" -gt 0 ]; then
+            log "NOTE: NTS pools (mode \"nts-pool\" with SRV resolution) need ntpd-rs 1.8.0 or newer."
+        fi
         die "Generated ntp.toml failed 'ntp-ctl validate'; leaving $NTPD_CONFIG unchanged."
     fi
     write_if_changed "$NTPD_CONFIG" "$tmp" 644
@@ -748,8 +840,9 @@ show_status() {
 
 # ─────────────────── NTS SERVER CHECK ──────────────────────
 PROBE_REASON=""     # set by nts_ke_probe on failure
-VERIFY_ACTIONS=()   # "replace|host|old_ip|new_ip" or "disable|host|ip|reason"
-VERIFY_USABLE=0     # servers that work as-is or after an IP replacement
+VERIFY_ACTIONS=()   # "replace|host|old_ip|new_ip" or "disable|host|ip|reason" (ip empty if unpinned)
+VERIFY_USABLE=0     # servers/pools that work as-is or after an IP replacement
+VERIFY_POOL_PROBLEMS=0  # failing pools; reported only, never edited by --fix
 
 # NTS key exchange on ip:4460 with the hostname as SNI. Passes only if the
 # certificate verifies for that hostname AND the server agrees to ntske/1 --
@@ -791,26 +884,173 @@ resolve_host() {
     done
 }
 
-# Checks every server. Fills VERIFY_ACTIONS / VERIFY_USABLE.
-# Returns 0 if all are fine, EXIT_SOURCES_NEED_FIX if any is stale or dead,
-# 2 if the check can't run (openssl missing).
+have_dig() { command -v dig &>/dev/null; }
+
+# First nameserver in /etc/resolv.conf: the resolver ntpd-rs itself uses for
+# SRV lookups (hickory reads resolv.conf). Empty if none can be found.
+system_resolver() {
+    local ns
+    ns="$(awk '$1 == "nameserver" { print $2; exit }' /etc/resolv.conf 2>/dev/null || true)"
+    ns="${ns%%%*}"   # drop an IPv6 zone index such as %eth0
+    [[ "$ns" =~ ^[0-9A-Fa-f.:]+$ ]] && printf '%s' "$ns"
+    return 0
+}
+
+# Target hostnames of the _ntske._tcp SRV records for a pool, one per line,
+# from the given resolver. The SRV port is ignored, as ntpd-rs does (it always
+# uses 4460 for SRV targets).
+srv_targets() {
+    local name="$1" resolver="$2"
+    dig +short +time=3 +tries=1 "_ntske._tcp.${name}." SRV "@${resolver}" 2>/dev/null \
+        | awk 'NF == 4 && $1 ~ /^[0-9]+$/ { sub(/\.$/, "", $4); print $4 }' \
+        | grep -E "$HOSTNAME_RE" | awk '!seen[$0]++' || true
+}
+
+# How a resolver answers the pool's SRV query with DNSSEC requested:
+#   signed   -> SRV records with their RRSIG (what ntpd-rs needs)
+#   unsigned -> SRV records but no RRSIG (stripped or unsigned zone)
+#   none     -> no SRV records at all
+srv_dnssec_status() {
+    local name="$1" resolver="$2" out
+    out="$(dig +noall +answer +dnssec +time=3 +tries=1 "_ntske._tcp.${name}." SRV "@${resolver}" 2>/dev/null || true)"
+    if ! awk '$4 == "SRV" { f = 1 } END { exit !f }' <<<"$out"; then
+        echo none
+    elif awk '$4 == "RRSIG" && $5 == "SRV" { f = 1 } END { exit !f }' <<<"$out"; then
+        echo signed
+    else
+        echo unsigned
+    fi
+}
+
+pool_problem() {
+    VERIFY_POOL_PROBLEMS=$((VERIFY_POOL_PROBLEMS + 1))
+    log "  FAIL   $1 ($2)"
+}
+
+# Checks one NTPD_RS_NTS_POOLS entry. Pools are never edited by --fix, so a
+# failure is only reported (VERIFY_POOL_PROBLEMS).
+verify_pool() {
+    parse_pool_entry "$1"
+    local name="${POOL_ADDR%.}" label tgt ip ok=0 tried=0 ns status dnssec_note="" last_reason=""
+    local -a targets ips
+
+    if [ "$POOL_SRV" = "false" ]; then
+        label="pool ${name} (no SRV)"
+        if ! have_dig; then log "  SKIP   ${label} (needs dig)"; return 0; fi
+        mapfile -t ips < <(resolve_host "$name")
+        if [ "${#ips[@]}" -eq 0 ]; then
+            pool_problem "$label" "name does not resolve"
+            return 0
+        fi
+        for ip in "${ips[@]}"; do
+            if nts_ke_probe "$ip" "$name"; then
+                VERIFY_USABLE=$((VERIFY_USABLE + 1))
+                log "  OK     ${label} ${ip}"
+                return 0
+            fi
+        done
+        pool_problem "$label" "${PROBE_REASON} at ${ips[*]}"
+        return 0
+    fi
+
+    label="pool ${name} (SRV _ntske._tcp.${name})"
+    if ! have_dig; then log "  SKIP   ${label} (needs dig)"; return 0; fi
+    mapfile -t targets < <(srv_targets "$name" "$NTPD_RS_VERIFY_RESOLVER")
+    if [ "${#targets[@]}" -eq 0 ]; then
+        pool_problem "$label" "no SRV records via ${NTPD_RS_VERIFY_RESOLVER}"
+        return 0
+    fi
+
+    for tgt in "${targets[@]}"; do
+        [ "$tried" -lt "$POOL_PROBE_LIMIT" ] || break
+        tried=$((tried + 1))
+        mapfile -t ips < <(resolve_host "$tgt")
+        last_reason="${tgt}: does not resolve"
+        for ip in "${ips[@]}"; do
+            if nts_ke_probe "$ip" "$tgt"; then
+                ok=$((ok + 1))
+                last_reason=""
+                break
+            fi
+            last_reason="${tgt}: ${PROBE_REASON}"
+        done
+    done
+
+    # ntpd-rs only accepts the SRV answer if it validates with DNSSEC through
+    # this box's own resolver; a resolver that strips signatures leaves the
+    # pool with zero servers even though every target works.
+    ns="$(system_resolver)"
+    if [ -z "$ns" ]; then
+        dnssec_note="no nameserver in /etc/resolv.conf to check DNSSEC against"
+    else
+        status="$(srv_dnssec_status "$name" "$ns")"
+        case "$status" in
+            unsigned) dnssec_note="this box's resolver ${ns} returns the SRV records without DNSSEC signatures; ntpd-rs rejects unsigned SRV answers and will find no pool servers" ;;
+            none)     dnssec_note="this box's resolver ${ns} returns no SRV records for it" ;;
+        esac
+    fi
+
+    if [ "$ok" -eq 0 ]; then
+        pool_problem "$label" "none of the ${tried} SRV targets tested answered NTS-KE (last: ${last_reason})${dnssec_note:+; ${dnssec_note}}"
+    elif [ -n "$dnssec_note" ]; then
+        pool_problem "$label" "$dnssec_note"
+    else
+        VERIFY_USABLE=$((VERIFY_USABLE + 1))
+        log "  OK     ${label}: ${#targets[@]} SRV targets, ${ok} of ${tried} tested answer NTS-KE, DNSSEC-signed via ${ns}"
+    fi
+}
+
+# Checks every server and pool. Fills VERIFY_ACTIONS / VERIFY_USABLE /
+# VERIFY_POOL_PROBLEMS.
+# Returns 0 if all are fine, EXIT_SOURCES_NEED_FIX if any is stale, dead or a
+# failing pool, 2 if the check can't run (openssl missing).
 verify_sources() {
-    local entry host ip addr found note
+    local entry host ip addr found note pinned_reason total problems
     local -a dns_ips
     VERIFY_ACTIONS=()
     VERIFY_USABLE=0
+    VERIFY_POOL_PROBLEMS=0
     if ! command -v openssl &>/dev/null; then
         log "Cannot check NTS servers: openssl is not installed."
         return 2
     fi
-    command -v dig &>/dev/null \
-        || log "NOTE: dig not found; only the pinned IPs are tested, stale IPs can't be replaced."
+    have_dig \
+        || log "NOTE: dig not found; only pinned IPs are tested, stale IPs can't be replaced, and unpinned servers and pools are skipped."
 
-    log "Checking ${#NTPD_RS_NTS_SERVERS[@]} NTS servers (DNS via ${NTPD_RS_VERIFY_RESOLVER}, NTS-KE on port ${NTS_KE_PORT})..."
+    log "Checking $(sources_summary) (DNS via ${NTPD_RS_VERIFY_RESOLVER}, NTS-KE on port ${NTS_KE_PORT})..."
     for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
-        host="${entry%%:*}"
-        ip="${entry#*:}"
+        parse_server_entry "$entry"
+        host="$SERVER_HOST"
+        ip="$SERVER_IP"
         mapfile -t dns_ips < <(resolve_host "$host")
+
+        # Unpinned: ntpd-rs uses whatever DNS returns, so test exactly that.
+        if [ -z "$ip" ]; then
+            if ! have_dig; then
+                log "  SKIP   ${host} (not pinned; needs dig)"
+                continue
+            fi
+            found=""
+            for addr in "${dns_ips[@]}"; do
+                if nts_ke_probe "$addr" "$host"; then
+                    found="$addr"
+                    break
+                fi
+            done
+            if [ -n "$found" ]; then
+                VERIFY_USABLE=$((VERIFY_USABLE + 1))
+                log "  OK     ${host} (not pinned; ${found} answers)"
+            else
+                if [ "${#dns_ips[@]}" -eq 0 ]; then
+                    pinned_reason="name does not resolve"
+                else
+                    pinned_reason="${PROBE_REASON} at ${dns_ips[*]}"
+                fi
+                VERIFY_ACTIONS+=("disable|${host}||${pinned_reason}")
+                log "  DEAD   ${host} (not pinned; ${pinned_reason})"
+            fi
+            continue
+        fi
 
         if nts_ke_probe "$ip" "$host"; then
             VERIFY_USABLE=$((VERIFY_USABLE + 1))
@@ -822,7 +1062,7 @@ verify_sources() {
             continue
         fi
 
-        local pinned_reason="$PROBE_REASON"
+        pinned_reason="$PROBE_REASON"
         found=""
         for addr in "${dns_ips[@]}"; do
             [ "$addr" = "$ip" ] && continue
@@ -847,21 +1087,28 @@ verify_sources() {
         fi
     done
 
-    if [ "${#VERIFY_ACTIONS[@]}" -eq 0 ]; then
-        log "All ${#NTPD_RS_NTS_SERVERS[@]} NTS servers are OK."
+    for entry in "${NTPD_RS_NTS_POOLS[@]}"; do
+        verify_pool "$entry"
+    done
+
+    total=$(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} ))
+    problems=$(( ${#VERIFY_ACTIONS[@]} + VERIFY_POOL_PROBLEMS ))
+    if [ "$problems" -eq 0 ]; then
+        log "All checked sources are OK ($(sources_summary))."
         return 0
     fi
-    log "${#VERIFY_ACTIONS[@]} of ${#NTPD_RS_NTS_SERVERS[@]} NTS servers need attention; ${VERIFY_USABLE} usable."
+    log "${problems} of ${total} sources need attention; ${VERIFY_USABLE} usable."
     return "$EXIT_SOURCES_NEED_FIX"
 }
 
 # Rewrites ENV_FILE from VERIFY_ACTIONS: stale IPs are replaced, dead entries
 # are commented out with a dated reason. Lines are matched by their exact
-# "hostname:ip" token, so the rest of the file is left exactly as it was.
+# "hostname:ip" token ("hostname" for unpinned servers), so the rest of the
+# file -- including NTPD_RS_NTS_POOLS -- is left exactly as it was.
 apply_source_fixes() {
-    local action kind host old new tmp backup mode today
+    local action kind host old new tmp backup mode today tok
     if [ "$VERIFY_USABLE" -eq 0 ]; then
-        die "Every NTS server failed the check -- that looks like a network or DNS problem, not dead servers. ${ENV_FILE} was not changed."
+        die "Every NTS source failed the check -- that looks like a network or DNS problem, not dead servers. ${ENV_FILE} was not changed."
     fi
     ensure_work_dir
     tmp="${WORK_DIR}/ntpd-rs.env.new"
@@ -870,7 +1117,9 @@ apply_source_fixes() {
 
     for action in "${VERIFY_ACTIONS[@]}"; do
         IFS='|' read -r kind host old new <<<"$action"
-        awk -v tok="${host}:${old}" -v kind="$kind" -v repl="${host}:${new}" \
+        tok="$host"
+        [ -n "$old" ] && tok="${host}:${old}"
+        awk -v tok="$tok" -v kind="$kind" -v repl="${host}:${new}" \
             -v note="disabled ${today} by --verify-sources: ${new}" '
             function has_tok(s, t,   i, a, b) {
                 i = index(s, t)
@@ -908,7 +1157,7 @@ apply_source_fixes() {
         if [ "$kind" = "replace" ]; then
             log "  replaced ${host} ${old} -> ${new}"
         else
-            log "  commented out ${host} (${old})"
+            log "  commented out ${host} (${old:-not pinned})"
         fi
     done
 }
@@ -970,8 +1219,15 @@ mode_verify_sources() {
         0) return 0 ;;
         2) exit 1 ;;
     esac
+    local pool_note="Failing pools are never changed by --fix; edit NTPD_RS_NTS_POOLS in ${ENV_FILE} by hand."
+    if [ "${#VERIFY_ACTIONS[@]}" -eq 0 ]; then
+        # Only pool problems: there is nothing --fix could change.
+        log "$pool_note"
+        exit "$EXIT_SOURCES_NEED_FIX"
+    fi
     if [ "$fix" -eq 0 ]; then
-        log "Nothing changed. Run with --verify-sources --fix to apply these fixes."
+        log "Nothing changed. Run with --verify-sources --fix to apply the server fixes."
+        [ "$VERIFY_POOL_PROBLEMS" -eq 0 ] || log "$pool_note"
         exit "$EXIT_SOURCES_NEED_FIX"
     fi
     apply_source_fixes
@@ -982,6 +1238,10 @@ mode_verify_sources() {
         log "Applied the updated server list."
     else
         log "ntpd-rs is not installed yet; the new server list will be used by the next install run."
+    fi
+    if [ "$VERIFY_POOL_PROBLEMS" -gt 0 ]; then
+        log "$pool_note"
+        exit "$EXIT_SOURCES_NEED_FIX"
     fi
 }
 
