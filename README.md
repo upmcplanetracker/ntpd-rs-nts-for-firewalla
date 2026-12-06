@@ -5,6 +5,10 @@ Secure your network time with authenticated **NTS (Network Time Security)** via 
 
 * * *
 
+AI Disclosure: I heavily relied on Claude Opus 5.5 for adding new features and ironing out bugs. 
+
+* * *
+
 BIG DISCLAIMER (READ THIS FIRST)
 --------------------------------
 
