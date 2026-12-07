@@ -1295,7 +1295,7 @@ mode_rollback() {
         log "Disabled hook: renamed to ${hook}.disabled (rename back to re-enable)."
     fi
 
-    log "Rollback complete. ntpd-rs is still installed but stopped; see README to uninstall."
+    log "Rollback complete. ntpd-rs is still installed but stopped; see docs/CONFIGURATION.md to uninstall."
 }
 
 main() {
