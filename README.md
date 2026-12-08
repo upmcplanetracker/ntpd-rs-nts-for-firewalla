@@ -49,6 +49,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [Troubleshooting FAQ](docs/CONFIGURATION.md#troubleshooting-faq)
 - [Updates and boot persistence](docs/CONFIGURATION.md#what-about-updates--boot-persistence) and [technical details](docs/CONFIGURATION.md#technical-details--caveats)
 - [Rollback](docs/CONFIGURATION.md#rollback-emergency-revert) and [uninstall](docs/CONFIGURATION.md#uninstall--revert-to-stock)
+- [Interrupted runs and safe writes](docs/CONFIGURATION.md#interrupted-runs--safe-writes) and [running the tests](docs/CONFIGURATION.md#running-the-tests)
 
 ## Related Firewalla repos
 
