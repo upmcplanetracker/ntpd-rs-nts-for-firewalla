@@ -1,0 +1,461 @@
+#!/bin/bash
+# =============================================================================
+# tests/run-tests.sh -- offline tests for install_and_enforce_ntpd-rs.sh
+#
+# Sources the installer (which then only defines its functions) and exercises
+# the parts that touch files, packages and firewall rules against a scratch
+# directory, with stub commands where a real Firewalla is needed.
+#
+# Usage: sudo tests/run-tests.sh
+# Needs root (load_env insists on a root-owned env file; the iptables tests
+# change the nat table). The iptables tests are skipped if iptables can't be
+# used; run them in a throwaway container or VM, not on the Firewalla itself.
+# =============================================================================
+# The tests set the installer's globals and replace some of its functions, so
+# unused-variable/function warnings are expected; single-quoted eval is intended.
+# shellcheck disable=SC2034,SC2329,SC2016
+set -uo pipefail
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT="${REPO_DIR}/install_and_enforce_ntpd-rs.sh"
+PASS=0
+FAIL=0
+SKIP=0
+
+# ─────────────────── HARNESS ──────────────────────
+ok()   { PASS=$((PASS + 1)); printf '  ok    %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$1"; [ -z "${2:-}" ] || printf '%s\n' "$2" | sed 's/^/        /'; }
+skip() { SKIP=$((SKIP + 1)); printf '  skip  %s\n' "$1"; }
+check() {  # check "name" command...
+    local name="$1"
+    shift
+    if "$@"; then ok "$name"; else bad "$name"; fi
+}
+check_fails() {  # check_fails "name" command...   (passes if the command fails)
+    local name="$1"
+    shift
+    if ( "$@" ) >/dev/null 2>&1; then bad "$name"; else ok "$name"; fi
+}
+check_eq() {  # check_eq "name" expected actual
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected: $2"$'\n'"actual:   $3"; fi
+}
+
+# Each test runs in its own subshell with fresh paths, so die/exit can't end the run.
+setup() {
+    T="$(mktemp -d /tmp/ntpd-rs-tests.XXXXXX)"
+    # shellcheck source=install_and_enforce_ntpd-rs.sh
+    source "$SCRIPT"
+    set +e
+    # Sourced inside a function, the script's `declare -A` is local to setup().
+    declare -gA LAN_V6_TARGET=()
+    CONFIG_HOME="${T}/config"
+    ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
+    INSTALLED_URL_FILE="${CONFIG_HOME}/ntpd-rs-installed-url"
+    POST_MAIN_DIR="${CONFIG_HOME}/post_main.d"
+    HOSTS_FILE="${T}/etc/hosts"
+    NTPD_CONFIG="${T}/etc/ntpd-rs/ntp.toml"
+    SYSTEMD_DIR="${T}/etc/systemd/system"
+    APT_PIN_FILE="${T}/etc/apt/preferences.d/block-ntp"
+    STATE_DIR="${T}/state"
+    RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
+    PENDING_RESTART_FILE="${STATE_DIR}/restart_pending"
+    LOCK_FILE="${STATE_DIR}/installer.lock"
+    LOG_DIR="${T}/log"
+    LOG_FILE="${LOG_DIR}/test.log"
+    TMP_BASE="$T"
+    mkdir -p "$CONFIG_HOME" "$POST_MAIN_DIR" "${T}/etc" "$STATE_DIR" "$LOG_DIR"
+    trap 'cleanup; rm -rf "$T"' EXIT
+}
+
+write_env() {  # write_env "<servers array body>" ["<pools array body>"]
+    {
+        printf 'NTPD_RS_NTS_SERVERS=(\n%s\n)\n' "$1"
+        printf 'NTPD_RS_NTS_POOLS=(\n%s\n)\n' "${2:-}"
+        printf 'NTPD_RS_VERSION="1.9.0"\n'
+    } > "$ENV_FILE"
+    chmod 644 "$ENV_FILE"
+}
+
+# ─────────────────── TESTS ──────────────────────
+t_ip_validation() (
+    setup
+    local a
+    for a in 1.2.3.4 255.255.255.255 0.0.0.0 ::1 :: 2001:db8::1 fd12:3456:789a::1 \
+             2001:0db8:0000:0000:0000:ff00:0042:8329 fe80::; do
+        check "is_ip accepts $a" is_ip "$a"
+    done
+    for a in 999.1.1.1 1.2.3 1.2.3.4.5 256.0.0.1 ::::: 1:::2 2001:db8::1::2 12345::1 \
+             :1:2:3:4:5:6:7 1:2:3:4:5:6:7: 1:2:3:4:5:6:7 abc ""; do
+        check_fails "is_ip rejects '$a'" is_ip "$a"
+    done
+)
+
+t_hosts_block() (
+    setup
+    printf '127.0.0.1 localhost\n10.0.0.5 nas\n' > "$HOSTS_FILE"
+    write_env '  "time.cloudflare.com:162.159.200.1"
+  "geo.example.org"'
+    load_env >/dev/null 2>&1
+    ensure_work_dir
+    apply_hosts_block 2>/dev/null
+    check "pinned server written to hosts" grep -qE '^162\.159\.200\.1 +time\.cloudflare\.com$' "$HOSTS_FILE"
+    check_fails "unpinned server not written" grep -q geo.example.org "$HOSTS_FILE"
+    check "other hosts lines kept" grep -qx '10.0.0.5 nas' "$HOSTS_FILE"
+    local before
+    before="$(cat "$HOSTS_FILE")"
+    apply_hosts_block 2>/dev/null
+    check_eq "second run is a no-op" "$before" "$(cat "$HOSTS_FILE")"
+    check_eq "exactly one BEGIN marker" 1 "$(grep -c "^${HOSTS_BEGIN}\$" "$HOSTS_FILE")"
+
+    # Regression: an orphan BEGIN used to make the second run delete every
+    # line between it and the newly appended END.
+    printf '127.0.0.1 localhost\n%s\n1.1.1.1 stale\n10.0.0.5 nas\n10.0.0.6 printer\n' "$HOSTS_BEGIN" > "$HOSTS_FILE"
+    before="$(cat "$HOSTS_FILE")"
+    apply_hosts_block 2>/dev/null
+    apply_hosts_block 2>/dev/null
+    check_eq "orphan BEGIN: file left untouched over two runs" "$before" "$(cat "$HOSTS_FILE")"
+
+    printf 'a\n%s\nb\n' "$HOSTS_END" > "${T}/h1"
+    check_fails "END without BEGIN is rejected" strip_hosts_block "${T}/h1"
+    printf '%s\nx\n%s\ny\n%s\n' "$HOSTS_BEGIN" "$HOSTS_BEGIN" "$HOSTS_END" > "${T}/h2"
+    check_fails "nested BEGIN is rejected" strip_hosts_block "${T}/h2"
+    printf 'a\n%s\nx\n%s\nb\n%s\ny\n%s\nc\n' "$HOSTS_BEGIN" "$HOSTS_END" "$HOSTS_BEGIN" "$HOSTS_END" > "${T}/h3"
+    check_eq "two well-formed blocks are both removed" $'a\nb\nc' "$(strip_hosts_block "${T}/h3")"
+
+    rm -f "$HOSTS_FILE"
+    apply_hosts_block 2>/dev/null
+    check "missing hosts file is created" grep -q time.cloudflare.com "$HOSTS_FILE"
+)
+
+t_write_if_changed() (
+    setup
+    local target="${T}/etc/target" real="${T}/real/file" ino_before
+    printf 'old\n' > "$target"
+    ino_before="$(stat -c %i "$target")"
+    printf 'new\n' > "${T}/src"
+    write_if_changed "$target" "${T}/src" 640
+    check_eq "content replaced" new "$(cat "$target")"
+    check_eq "mode applied" 640 "$(stat -c %a "$target")"
+    check "replaced by rename (new inode)" [ "$(stat -c %i "$target")" != "$ino_before" ]
+    check_eq "WRITE_CHANGED set" 1 "$WRITE_CHANGED"
+    check_eq "no temp files left" "" "$(find "${T}/etc" -name '.target.*')"
+
+    write_if_changed "$target" "${T}/src" 640
+    check_eq "unchanged content: WRITE_CHANGED=0" 0 "$WRITE_CHANGED"
+
+    mkdir -p "${T}/real"
+    printf 'x\n' > "$real"
+    ln -s "$real" "${T}/etc/link"
+    write_if_changed "${T}/etc/link" "${T}/src" 644
+    check "symlink kept" [ -L "${T}/etc/link" ]
+    check_eq "symlink target updated" new "$(cat "$real")"
+
+    printf 'other\n' > "${T}/src2"
+    check_fails "missing source returns failure" write_if_changed "$target" "${T}/does-not-exist" 644
+    check_eq "target untouched after failure" new "$(cat "$target")"
+
+    rm -f "$PENDING_RESTART_FILE"
+    MARK_RESTART=1
+    write_if_changed "$target" "${T}/src2" 644
+    MARK_RESTART=0
+    check "MARK_RESTART=1 records a pending restart" [ -e "$PENDING_RESTART_FILE" ]
+)
+
+t_load_env_inputs() (
+    setup
+    write_env '  "a.example.org:999.1.1.1"'
+    check_fails "invalid pinned IPv4 is rejected" load_env
+    write_env '  "a.example.org:1.1.1.1"
+  "a.example.org:2.2.2.2"'
+    check_fails "duplicate server hostname is rejected" load_env
+    write_env '' '  "srv.sectime.org.:4"
+  "srv.sectime.org:2"'
+    check_fails "duplicate pool is rejected" load_env
+    write_env '  "a.example.org:1.1.1.1"'
+    sed -i 's/$/\r/' "$ENV_FILE"
+    check_fails "CRLF env file is rejected" load_env
+    write_env '  "a.example.org:2001:db8::1"'
+    check "IPv6 pin accepted" eval '(load_env) 2>/dev/null'
+    mv "$ENV_FILE" "${T}/real.env"
+    ln -s "${T}/real.env" "$ENV_FILE"
+    load_env 2>/dev/null
+    check_eq "symlinked env file resolved to its target" "${T}/real.env" "$ENV_FILE"
+)
+
+# Runs apply_source_fixes on the current env file and prints FIX_CHANGED/FIX_RC.
+run_fix() {
+    load_env 2>/dev/null
+    VERIFY_USABLE=1
+    VERIFY_ACTIONS=("$@")
+    apply_source_fixes 2>/dev/null
+}
+
+t_source_fixes() (
+    setup
+    local servers
+    write_env '  "time.cloudflare.com:162.159.200.1"
+  "ohio.time.system76.com:3.134.129.152"
+  "dead.example.net:203.0.113.7"
+  "geo.example.org"' '  "srv.sectime.org.:4"'
+    run_fix "replace|ohio.time.system76.com|3.134.129.152|3.134.200.200" \
+            "disable|dead.example.net|203.0.113.7|TLS answers on 4460 but it is not NTS-KE" \
+            "disable|geo.example.org||name does not resolve"
+    check_eq "multi-line: FIX_CHANGED" 1 "$FIX_CHANGED"
+    check_eq "multi-line: FIX_RC" 0 "$FIX_RC"
+    servers="$(env_file_entries "$ENV_FILE" | grep '^S' | tr '\n' ' ')"
+    check_eq "multi-line: resulting servers" "Stime.cloudflare.com:162.159.200.1 Sohio.time.system76.com:3.134.200.200 " "$servers"
+    check_eq "multi-line: pool untouched" "Psrv.sectime.org.:4" "$(env_file_entries "$ENV_FILE" | grep '^P')"
+    check "multi-line: dead entry kept as a dated comment" \
+        grep -qE '^ *# "dead\.example\.net:203\.0\.113\.7" +# disabled [0-9-]+ by --verify-sources: TLS answers' "$ENV_FILE"
+    check "multi-line: backup written" eval 'compgen -G "${ENV_FILE}.bak-*" >/dev/null'
+
+    # Regression: a one-line array used to get the whole line, including
+    # "NTPD_RS_NTS_SERVERS=(", commented out, breaking every later run.
+    printf 'NTPD_RS_NTS_SERVERS=("a.example.org:1.1.1.1" "b.example.org:2.2.2.2")\nNTPD_RS_NTS_POOLS=()\n' > "$ENV_FILE"
+    run_fix "disable|a.example.org|1.1.1.1|no response on 4460"
+    check_eq "one-line array: still sources, entry removed" "Sb.example.org:2.2.2.2" "$(env_file_entries "$ENV_FILE")"
+    check "one-line array: removed entry recorded in a comment" grep -q '# "a.example.org:1.1.1.1" disabled' "$ENV_FILE"
+
+    # The same name as a server and a pool: only the server may change.
+    printf 'NTPD_RS_NTS_POOLS=(\n  "pool.example.org:2:nosrv"\n)\nNTPD_RS_NTS_SERVERS=(\n  "keep.example.org:1.1.1.1"\n  "pool.example.org"\n)\n' > "$ENV_FILE"
+    run_fix "disable|pool.example.org||no response on 4460"
+    check_eq "pool entry with the server's name untouched" "Ppool.example.org:2:nosrv" "$(env_file_entries "$ENV_FILE" | grep '^P')"
+    check_eq "server entry disabled" "Skeep.example.org:1.1.1.1" "$(env_file_entries "$ENV_FILE" | grep '^S')"
+
+    # Entry not written literally (built from a variable): nothing to edit.
+    local before
+    # shellcheck disable=SC2016  # $X must reach the file unexpanded
+    printf 'X="c.example.org:3.3.3.3"\nNTPD_RS_NTS_SERVERS=(\n  "$X"\n  "d.example.org:4.4.4.4"\n)\n' > "$ENV_FILE"
+    before="$(cat "$ENV_FILE")"
+    run_fix "disable|c.example.org|3.3.3.3|no response on 4460"
+    check_eq "unmatched entry: FIX_RC=3" 3 "$FIX_RC"
+    check_eq "unmatched entry: FIX_CHANGED=0" 0 "$FIX_CHANGED"
+    check_eq "unmatched entry: file unchanged" "$before" "$(cat "$ENV_FILE")"
+
+    # Backslashes in a reason used to be eaten by awk -v.
+    write_env '  "a.example.org:1.1.1.1"
+  "b.example.org:2.2.2.2"'
+    run_fix 'disable|a.example.org|1.1.1.1|odd \n reason'
+    check "reason written verbatim" grep -qF 'odd \n reason' "$ENV_FILE"
+)
+
+t_restart_counter() (
+    setup
+    printf 'garbage' > "$RESTART_COUNTER_FILE"
+    check_eq "garbled counter reads as 0" 0 "$(restart_counter get)"
+    : > "$RESTART_COUNTER_FILE"
+    check_eq "empty counter reads as 0" 0 "$(restart_counter get)"
+    restart_counter increment
+    restart_counter increment
+    check_eq "increments" 2 "$(restart_counter get)"
+)
+
+t_installed_marker() (
+    setup
+    package_installed() { return 0; }
+    installed_version() { echo "1.9.0"; }
+    local url="https://example.org/ntpd-rs_1.9.0-1_amd64.deb"
+    check_fails "no marker: not installed from URL" installed_from_url "$url"
+    printf '%s\n' "$url" > "$INSTALLED_URL_FILE"
+    check "old one-line marker still accepted" installed_from_url "$url"
+    ensure_work_dir
+    record_installed "$url" "1.9.0" 2>/dev/null
+    check "two-line marker accepted" installed_from_url "$url"
+    installed_version() { echo "1.8.0"; }
+    check_fails "version changed by hand: reinstall" installed_from_url "$url"
+)
+
+t_verify_package() (
+    setup
+    ensure_work_dir
+    local pkg="${T}/pkg" deb="${T}/ntpd-rs_1.9.0-1_amd64.deb"
+    mkdir -p "${pkg}/DEBIAN" "${pkg}/usr/share/doc/ntpd-rs"
+    printf 'Package: ntpd-rs\nVersion: 1.9.0-1\nArchitecture: all\nMaintainer: test <t@example.org>\nDescription: test\n' > "${pkg}/DEBIAN/control"
+    head -c 200000 /dev/urandom > "${pkg}/usr/share/doc/ntpd-rs/blob"
+    dpkg-deb -Zgzip --build "$pkg" "$deb" >/dev/null 2>&1 || { skip "dpkg-deb not usable"; return 0; }
+    NTPD_RS_DEB_SHA256=""
+    check "intact package passes (custom URL)" verify_package "$deb" "https://example.org/x.deb" 2>/dev/null
+    truncate -s 100000 "$deb"
+    check_fails "truncated package is rejected" verify_package "$deb" "https://example.org/x.deb"
+)
+
+t_purge_guard() (
+    setup
+    ensure_work_dir
+    mkdir -p "${T}/bin"
+    printf '#!/bin/sh\necho "Purg chrony [4.2]"\necho "Remv firewalla-thing [1.0]"\n' > "${T}/bin/apt-get"
+    chmod +x "${T}/bin/apt-get"
+    PATH="${T}/bin:${PATH}"
+    SYSTEMCTL=true
+    pkg_present() { [ "$1" = "chrony" ]; }
+    run_apt() { echo called > "${T}/apt-called"; }
+    neutralize_conflicts 2>/dev/null
+    check "purge skipped when it would remove another package" [ ! -e "${T}/apt-called" ]
+    printf '#!/bin/sh\necho "Purg chrony:amd64 [4.2]"\n' > "${T}/bin/apt-get"
+    neutralize_conflicts 2>/dev/null
+    check "purge runs when only our packages go" [ -e "${T}/apt-called" ]
+)
+
+t_hooks_and_lock() (
+    setup
+    SCRIPT_PATH="${T}/elsewhere/my-copy.sh"
+    SCRIPT_NAME="my-copy.sh"
+    mkdir -p "${T}/elsewhere"
+    printf 'script body\n' > "$SCRIPT_PATH"
+    printf 'old version\n' > "${POST_MAIN_DIR}/${CANONICAL_NAME}"
+    cp "$SCRIPT_PATH" "${POST_MAIN_DIR}/renamed.sh"
+    printf 'unrelated\n' > "${POST_MAIN_DIR}/other.sh"
+    disable_hooks 2>/dev/null
+    check "canonical name disabled" [ -e "${POST_MAIN_DIR}/${CANONICAL_NAME}.disabled" ]
+    check "identical copy under another name disabled" [ -e "${POST_MAIN_DIR}/renamed.sh.disabled" ]
+    check "unrelated hook left alone" [ -e "${POST_MAIN_DIR}/other.sh" ]
+
+    rm -f "$SCRIPT_PATH"
+    (acquire_lock enforce 2>/dev/null; echo "continued") > "${T}/out"
+    check_eq "queued run exits when its script was disabled" "" "$(cat "${T}/out")"
+    (acquire_lock rollback 2>/dev/null; echo "continued") > "${T}/out"
+    check_eq "rollback still runs" "continued" "$(cat "${T}/out")"
+)
+
+# Stub systemctl: records calls; "restart" fails while ${T}/fail-restart exists.
+make_systemctl_stub() {
+    cat > "${T}/systemctl" <<EOF
+#!/bin/bash
+echo "\$*" >> "${T}/systemctl.calls"
+case "\$1" in
+    restart) [ ! -e "${T}/fail-restart" ] ;;
+    is-active) [ -e "${T}/active" ] ;;
+    show) echo no ;;
+    cat) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "${T}/systemctl"
+    SYSTEMCTL="${T}/systemctl"
+}
+
+t_restart_tracking() (
+    setup
+    make_systemctl_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    load_env 2>/dev/null
+    LAN_IFACES=(br0); LAN_V4_ADDRS=(192.168.1.1); LAN_V6_TARGET=()
+    ntp_ctl_bin() { :; }
+    apply_intercept_rules() { :; }
+    touch "${T}/active"
+
+    (apply_and_enforce >/dev/null 2>&1)
+    check "first run restarts" grep -q '^restart' "${T}/systemctl.calls"
+    check "marker cleared after a successful restart" [ ! -e "$PENDING_RESTART_FILE" ]
+
+    # A run that wrote the config but died before the restart.
+    : > "${T}/systemctl.calls"
+    touch "$PENDING_RESTART_FILE"
+    (apply_and_enforce >/dev/null 2>&1)
+    check "pending marker forces the restart on the next run" grep -q '^restart' "${T}/systemctl.calls"
+
+    : > "${T}/systemctl.calls"
+    (apply_and_enforce >/dev/null 2>&1)
+    check_fails "no change, no marker: no restart" grep -q "^restart" "${T}/systemctl.calls"
+
+    # A new config that won't start: the previous one comes back.
+    local good
+    good="$(cat "$NTPD_CONFIG")"
+    check "a config exists before the failing change" [ -n "$good" ]
+    LAN_V4_ADDRS=(192.168.1.1 192.168.2.1)
+    touch "${T}/fail-restart"
+    check_fails "failed start exits non-zero" apply_and_enforce
+    check_eq "previous ntp.toml restored after a failed start" "$good" "$(cat "$NTPD_CONFIG")"
+)
+
+t_iptables() (
+    setup
+    if ! command -v iptables >/dev/null || ! iptables -w 5 -t nat -S PREROUTING >/dev/null 2>&1; then
+        skip "iptables tests (iptables nat table not usable here)"
+        return 0
+    fi
+    IPTABLES="$(command -v iptables)"
+    IP6TABLES="$(command -v ip6tables)"
+    IPTABLES_RESTORE="$(command -v iptables-restore)"
+    IP6TABLES_RESTORE="$(command -v ip6tables-restore)"
+    NAT_CHAIN="NTPD_RS_TEST"
+    LAN_IFACES=(br0 br1)
+    LAN_V6_TARGET=(["br0"]="fd00::1")
+
+    apply_intercept_rules >/dev/null 2>&1
+    apply_intercept_rules >/dev/null 2>&1
+    check_eq "IPv4 chain holds one rule per LAN interface" 2 "$(iptables -t nat -S "$NAT_CHAIN" | grep -c -- '-A ')"
+    check_eq "PREROUTING jumps to the chain exactly once" 1 "$(iptables -t nat -S PREROUTING | grep -c -- "-j ${NAT_CHAIN}\$")"
+    if ip6tables -t nat -S PREROUTING >/dev/null 2>&1; then
+        check_eq "IPv6 chain holds the DNAT rule" 1 "$(ip6tables -t nat -S "$NAT_CHAIN" | grep -c 'DNAT')"
+    fi
+
+    LAN_IFACES=(br0)
+    IPTABLES_RESTORE="/nonexistent"   # fallback path
+    apply_intercept_rules >/dev/null 2>&1
+    check_eq "fallback rebuild replaces the rules" 1 "$(iptables -t nat -S "$NAT_CHAIN" | grep -c -- '-A ')"
+
+    # Legacy rule from older versions of the script.
+    iptables -t nat -A PREROUTING -i br9 -p udp -m udp --dport 123 -j REDIRECT --to-ports 123
+    check "remove_intercept_rules reports success" eval 'remove_intercept_rules 2>/dev/null'
+    check_fails "chain gone" iptables -t nat -S "$NAT_CHAIN"
+    check_fails "legacy rule gone" eval 'iptables -t nat -S PREROUTING | grep -q br9'
+)
+
+t_rollback() (
+    setup
+    make_systemctl_stub
+    run_apt() { :; }
+    IPTABLES="$(command -v iptables || echo /nonexistent)"
+    IP6TABLES="$(command -v ip6tables || echo /nonexistent)"
+    NAT_CHAIN="NTPD_RS_TEST"
+    if ! "$IPTABLES" -w 5 -t nat -S PREROUTING >/dev/null 2>&1; then
+        remove_intercept_rules() { :; }   # no usable nat table here
+    fi
+    SCRIPT_PATH="${POST_MAIN_DIR}/${CANONICAL_NAME}"
+    SCRIPT_NAME="$CANONICAL_NAME"
+    printf 'script\n' > "$SCRIPT_PATH"
+    mkdir -p "${SYSTEMD_DIR}/ntpd-rs.service.d" "$(dirname "$APT_PIN_FILE")"
+    printf 'ours\n' > "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+    printf 'users own\n' > "${SYSTEMD_DIR}/ntpd-rs.service.d/local.conf"
+    printf 'pin\n' > "$APT_PIN_FILE"
+    printf '127.0.0.1 localhost\n%s\n1.1.1.1 x\n%s\n' "$HOSTS_BEGIN" "$HOSTS_END" > "$HOSTS_FILE"
+    touch "$PENDING_RESTART_FILE"
+
+    check "rollback succeeds" eval '(mode_rollback) >/dev/null 2>&1'
+    check "hook disabled" [ -e "${SCRIPT_PATH}.disabled" ]
+    check "our override removed" [ ! -e "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf" ]
+    check "user's own drop-in kept" [ -e "${SYSTEMD_DIR}/ntpd-rs.service.d/local.conf" ]
+    check "apt pin removed" [ ! -e "$APT_PIN_FILE" ]
+    check_eq "hosts block removed" "127.0.0.1 localhost" "$(cat "$HOSTS_FILE")"
+    check "pending-restart marker removed" [ ! -e "$PENDING_RESTART_FILE" ]
+    check "timesyncd enabled" grep -q 'enable --now systemd-timesyncd' "${T}/systemctl.calls"
+
+    # A failing step must not stop the others, and must fail the rollback.
+    printf '%s\nunterminated\n' "$HOSTS_BEGIN" > "$HOSTS_FILE"
+    printf 'pin\n' > "$APT_PIN_FILE"
+    check_fails "rollback with a failing step exits non-zero" mode_rollback
+    check "later steps still ran" [ ! -e "$APT_PIN_FILE" ]
+)
+
+# ─────────────────── MAIN ──────────────────────
+if [ "${EUID}" -ne 0 ]; then
+    echo "Run as root (sudo $0)." >&2
+    exit 2
+fi
+
+# Tests run in subshells, so count their results from what they print.
+for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
+         t_restart_counter t_installed_marker t_verify_package t_purge_guard \
+         t_hooks_and_lock t_restart_tracking t_rollback t_iptables; do
+    echo "${t#t_}"
+    out="$("$t" 2>&1)"
+    [ -z "$out" ] || printf '%s\n' "$out"
+    PASS=$((PASS + $(grep -c '^  ok ' <<<"$out")))
+    FAIL=$((FAIL + $(grep -c '^  FAIL ' <<<"$out")))
+    SKIP=$((SKIP + $(grep -c '^  skip ' <<<"$out")))
+done
+
+echo
+echo "${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
+[ "$FAIL" -eq 0 ]

@@ -63,14 +63,14 @@ The script will:
 
 *   **Auto discover** your LAN interfaces: bridges with an IPv4 address (falling back to physical `eth*`/`en*`/`wl*` interfaces if there are none), excluding the WAN (the interface holding the default route), names containing `wan`, `ppp`, `tun`, `wg`, `vpn`, and container bridges (`docker*`, `br-*`, `virbr*`, `lxc*`, `cni*`, `podman*`).
 *   **Auto detect** each LAN interface's IPv4 addresses and its IPv6 ULA (or, if none, global) address, and configure them as listen addresses in `/etc/ntpd-rs/ntp.toml`. The generated config is checked with `ntp-ctl validate` before it is installed.
-*   **Install** `ntpd-rs` 1.x from the official pre-built `.deb`, checksum-verified. If a later download fails (for example, the WAN isn't up yet at boot), the already-installed version is kept and enforcement continues.
+*   **Install** `ntpd-rs` 1.x from the official pre-built `.deb`, checksum-verified (and checked to be complete). Downloads are https-only and capped at 5 minutes. If a later download fails (for example, the WAN isn't up yet at boot), the already-installed version is kept and enforcement continues. If an earlier install was cut off (power loss mid-install), the script first runs `dpkg --configure -a` to recover, because apt refuses to install anything until that has run.
 *   **Mask & Lock** competing NTP services (`chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) via an apt preferences pin, once ntpd-rs is installed.
 *   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/home/pi/.firewalla/config/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
 *   **Apply** `iptables` and `ip6tables` redirect rules in a dedicated `NTPD_RS_INTERCEPT` nat chain, rebuilt on every run, so NTP traffic on all LAN interfaces reaches the local ntpd-rs.
 *   **Add** a systemd override so ntpd-rs restarts automatically if it crashes (the upstream unit ships with `Restart=no`).
 *   **Use** six working (as of December 2026) NTS servers, defined in `/home/pi/.firewalla/config/ntpd-rs.env`.
 
-Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running.
+Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running. An interrupted run is safe too -- see [Interrupted Runs](#interrupted-runs--safe-writes).
 
 When you run the script by hand, it also checks every NTS server in the env file (see [Checking Your NTS Servers](#checking-your-nts-servers---verify-sources)) and prints warnings for any that are stale or dead, without changing anything. It then waits (up to 2 minutes) for ntpd-rs to synchronize before printing `ntp-ctl status`, so you see real sources instead of an all-zero, stratum-16 snapshot. Boot-time runs from `post_main.d` don't wait.
 
@@ -101,11 +101,12 @@ All editable settings live in **`/home/pi/.firewalla/config/ntpd-rs.env`**, not 
 *   Each server entry is `hostname:ip`. The hostname becomes the NTS source address in `ntp.toml`; the IP is pinned in `/etc/hosts` (see [Hosts File Fix](#hosts-file-fix)) so the handshake doesn't depend on local DNS being ready this early in boot.
 *   A server entry can also be just `hostname`, with no IP. It is then **not** pinned and is resolved through normal DNS -- use this for names that hand out a different nearby server on each lookup (geo-DNS), such as `0.ke.sectime.org`, where pinning one address would defeat the point.
 *   `NTPD_RS_NTS_POOLS` lists NTS pools -- see [NTS Pools](#nts-pools-experimental) below. It's optional and empty by default.
-*   Add, remove, or edit entries as needed -- at least one server **or** pool is required, or the script exits with an error. Malformed entries are rejected.
+*   Add, remove, or edit entries as needed -- at least one server **or** pool is required, or the script exits with an error. Malformed entries are rejected, including pinned IPs that aren't valid IPv4/IPv6 addresses (e.g. `999.1.1.1`) and a hostname or pool listed twice.
 *   `NTPD_RS_OBSERVATION_PATH` sets the `ntp-ctl` observation socket path (defaults to `/run/ntpd-rs/observe`; only change it if you have a specific reason to).
 *   `NTPD_RS_VERIFY_RESOLVER` is the DNS server `--verify-sources` asks for each hostname's current address (default `1.1.1.1`).
 *   `NTPD_RS_VERSION` picks the official ntpd-rs release (1.x only). `NTPD_RS_DEB_URL` overrides it with your own `https://` `.deb`; `NTPD_RS_DEB_SHA256` pins the exact package hash (needed to verify a custom URL). The file lists the v1.9.0 hashes for reference.
-*   Keep this file owned by `root:root` and not group/world-writable (`chmod 644` or `600`), since it's sourced directly into a root-running script. The script refuses to run otherwise.
+*   Keep this file owned by `root:root` and not group/world-writable (`chmod 644` or `600`), since it's sourced directly into a root-running script. The script refuses to run otherwise. If the path is a symlink, these checks apply to the file it points to.
+*   Save it with Unix (LF) line endings. A file edited on Windows (CRLF) is refused with the `sed` command that fixes it.
 
 After changing the server or pool lists or the observation path, apply it with:
 
@@ -188,7 +189,7 @@ Example:
       DEAD   time.example.net 203.0.113.7 (TLS answers on 4460 but it is not NTS-KE)
       OK     pool srv.sectime.org (SRV _ntske._tcp.srv.sectime.org): 12 SRV targets, 4 of 4 tested answer NTS-KE, DNSSEC-signed via 127.0.0.1
     2 of 7 sources need attention; 6 usable.
-    Nothing changed. Run with --verify-sources --fix to apply these fixes.
+    Nothing changed. Run with --verify-sources --fix to apply the server fixes.
 
 On its own, `--verify-sources` changes nothing and exits with code `3` if anything needs attention (`0` if all are OK), so you can also use it from a script.
 
@@ -196,11 +197,15 @@ To apply the fixes:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources --fix
 
-This saves a backup next to the file (`ntpd-rs.env.bak-YYYYMMDD-HHMMSS`), replaces stale IPs, and comments out dead servers with a dated reason (for example `# "time.example.net:203.0.113.7"  # disabled 2026-12-05 by --verify-sources: TLS answers on 4460 but it is not NTS-KE`). To bring a server back, remove the `# ` in front of its line. The rest of the file is left exactly as it was. The new list is then applied like `--update-config`.
+This saves a backup next to the file (`ntpd-rs.env.bak-YYYYMMDD-HHMMSS`), replaces stale IPs, and comments out dead servers with a dated reason (for example `# "time.example.net:203.0.113.7"  # disabled 2026-12-05 by --verify-sources: TLS answers on 4460 but it is not NTS-KE`). To bring a server back, remove the `# ` in front of its line. The new list is then applied like `--update-config`.
+
+Only entries inside `NTPD_RS_NTS_SERVERS=( ... )` are edited; pools, comments and everything else in the file stay exactly as they were. If a dead server shares its line with other entries (for example a one-line `NTPD_RS_NTS_SERVERS=("a:1.2.3.4" "b:5.6.7.8")`), only that entry is cut out and recorded in a comment at the end of the line, so the other servers keep working. Before the file is replaced, the edited copy is loaded the same way the script loads it and must list exactly the expected servers and pools; if it doesn't (an unusual layout, such as entries built from variables), the file is not touched and the script tells you to make the change by hand. The new file replaces the old one in a single step, so an interrupted `--fix` can't leave a half-written env file.
+
+`--fix` exits with code `3` if any fix couldn't be applied (an entry it couldn't find) or a pool still fails, and `0` once everything it found has been fixed.
 
 If **every** server and pool fails, `--fix` refuses to change anything: that almost always means the Firewalla's internet or DNS is down, not that all the servers died at once.
 
-The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings.
+The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings. The check itself doesn't block other runs of the script (it only reads); `--fix` waits for any other run to finish before it changes anything.
 
 * * *
 
@@ -371,7 +376,15 @@ In the `ntp-ctl status` output, each source shows an **NTS cookies** line. `8/8 
 
 ### Q: The script says ntpd-rs failed health checks and it stopped restarting it.
 
-After three consecutive failed health checks (not running, or stuck at stratum 16 for more than 15 minutes), the script logs `CRITICAL` and stops restarting ntpd-rs, so it doesn't loop. Investigate with `sudo journalctl -u ntpd-rs`, fix the cause, then delete `/var/lib/ntpd-rs/restart_counter`.
+After three consecutive failed health checks (not running, or stuck at stratum 16 for more than 15 minutes), the script logs `CRITICAL` and stops restarting ntpd-rs, so it doesn't loop. Investigate with `sudo journalctl -u ntpd-rs`, fix the cause, then delete `/var/lib/ntpd-rs/restart_counter`. (An unreadable or empty counter file counts as 0.)
+
+### Q: The log says ntpd-rs "failed to start on the new configuration".
+
+A new `ntp.toml` passed `ntp-ctl validate` but ntpd-rs wouldn't start with it (for example, it couldn't bind one of the listen addresses). The script puts the previous `ntp.toml` back and restarts ntpd-rs on it, so time sync keeps running, and leaves the intercept rules as they were. Check `sudo journalctl -u ntpd-rs` for the reason; the next run tries the new configuration again.
+
+### Q: The log warns that `/etc/hosts` has an unmatched marker.
+
+The `# BEGIN NTPD-RS HOSTS` / `# END NTPD-RS HOSTS` lines no longer form a pair (one was deleted or duplicated by hand). The script then leaves `/etc/hosts` alone rather than guess which lines belong to the block. Remove the stray marker line (and any old pins after it) with `sudo nano /etc/hosts`, then run `--update-config`. Firewalla also restores `/etc/hosts` at reboot.
 
 ### Q: The "NTP Intercept" slider in the Firewalla app shows OFF, but clients still can't use their own NTP servers.
 
@@ -399,15 +412,27 @@ The script lives in **/home/pi/.firewalla/config/post_main.d/**, Firewalla's nat
 
 The script does **not** run on a timer. Between runs, the systemd override (`Restart=on-failure`) restarts ntpd-rs if it crashes.
 
+Firewalla can start the script several times in a row (for example during an update). Runs take turns: a run waits up to 15 minutes for the previous one to finish, then gives up and logs an error. A manual run stops blocking the others once the system changes are done, before it checks your servers and waits for sync. If `--rollback` disables the script while another run is waiting its turn, that run exits without changing anything.
+
 To upgrade ntpd-rs, change `NTPD_RS_VERSION` in `/home/pi/.firewalla/config/ntpd-rs.env` (1.x only) and run the script once without arguments.
 
 * * *
 
 ## Technical Details & Caveats
 
+### Interrupted Runs & Safe Writes
+
+Firewalla runs the script at boot and whenever its services restart, so a run can be cut off by a reboot, a power loss or a full disk. The script is written so that this never loses data or leaves time sync broken:
+
+*   Every file it writes (`/etc/hosts`, `ntp.toml`, the systemd override, `ntpd-rs.env` during `--fix`, its own state files) is written to a temporary file next to it and then renamed into place, so it is either the old version or the new one, never half-written.
+*   Before it changes a file ntpd-rs reads, it records that a restart is pending (`/var/lib/ntpd-rs/restart_pending`). If the run dies before restarting ntpd-rs, the next run sees the marker and restarts it, instead of finding the files "unchanged" and leaving ntpd-rs on the old configuration. The same goes for a systemd override that was written but never reloaded.
+*   The intercept chain is replaced in one `iptables-restore --noflush` transaction, so it is never half-built. All `iptables` calls wait (up to 30 s) for the firewall lock that Firewalla holds while it rebuilds its own rules, instead of failing straight away.
+*   `ntp-ctl` calls and downloads have time limits, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever.
+*   The installer log (`/log/ntpd-rs-installer.log`) is moved to `ntpd-rs-installer.log.1` once it passes 1 MB, so it can't fill Firewalla's `/log` partition.
+
 ### Competing Services Neutralization
 
-Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
+Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). It first asks apt what that purge would remove; if it would also remove any other package (something that depends on one of them), the purge is skipped with a warning naming those packages. Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
 
 ### Hosts File Fix
 
@@ -422,7 +447,7 @@ Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` 
     18.228.202.30    brazil.time.system76.com
     # END NTPD-RS HOSTS
 
-Only the lines between the markers are ever replaced; if the `END` marker is missing, the script leaves the file alone rather than deleting everything after `BEGIN`.
+Only the lines between the markers are ever replaced. If the markers don't form a clean pair (a `BEGIN` without an `END`, or the other way round), the script leaves the file alone and logs a warning rather than guess where the block ends -- see the [FAQ](#q-the-log-warns-that-etchosts-has-an-unmatched-marker).
 
 Note that `/etc/hosts` is system-wide: if the Firewalla's DNS service reads it, LAN clients looking up these names may also get the pinned addresses.
 
@@ -461,13 +486,15 @@ If time sync breaks and you need the stock behaviour back immediately:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --rollback
 
-This, without needing internet access:
+This, without needing internet access and in this order:
 
-*   stops and disables ntpd-rs and removes its systemd override,
-*   removes all NTP intercept rules (IPv4 and IPv6),
+*   renames the script in `post_main.d` to `install_and_enforce_ntpd-rs.sh.disabled` (and any other copy of it there) so Firewalla stops running it,
+*   removes all NTP intercept rules (IPv4 and IPv6) -- before ntpd-rs stops, so LAN clients are never redirected to a server that isn't running,
+*   stops and disables ntpd-rs and removes the systemd override this script added (other drop-ins in that directory are kept),
 *   removes the `/etc/hosts` block and the apt pin, and unmasks the competing services,
-*   re-enables and starts `systemd-timesyncd`,
-*   renames the script to `install_and_enforce_ntpd-rs.sh.disabled` so Firewalla stops running it at boot.
+*   re-enables and starts `systemd-timesyncd`.
+
+Every step is attempted even if an earlier one fails. If any fails, the rollback ends with an error naming the steps that need a look; otherwise it reports success.
 
 ntpd-rs stays installed. To turn everything back on, rename the script back to `.sh` and run it.
 
@@ -484,17 +511,18 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
     sudo /home/pi/firewalla/scripts/apt-get.sh purge -y ntpd-rs
 
     # 3. Delete the remaining files and directories
+    #    (the rollback already removed the systemd override)
     sudo rm -rf /etc/ntpd-rs \
-                /var/lib/ntpd-rs \
-                /etc/systemd/system/ntpd-rs.service.d \
-                /etc/systemd/system/ntpd-rsd.service.d
+                /var/lib/ntpd-rs
     sudo rm -f /home/pi/.firewalla/config/ntpd-rs.env \
+               /home/pi/.firewalla/config/ntpd-rs.env.bak-* \
                /home/pi/.firewalla/config/ntpd-rs-url.conf \
                /home/pi/.firewalla/config/ntpd-rs-installed-url \
                /etc/ntpd-rs.env \
                /etc/ntpd-rs-url.conf \
                /etc/ntpd-rs-interface.conf \
                /log/ntpd-rs-installer.log \
+               /log/ntpd-rs-installer.log.1 \
                /log/ntpd-rs_latest.deb \
                /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled
     sudo systemctl daemon-reload
@@ -504,7 +532,17 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
 
 No reboot is needed: the rollback removes the intercept rules immediately.
 
-Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` along with everything else. If you've customized your server list and might reinstall later, back that file up first: `sudo cp /home/pi/.firewalla/config/ntpd-rs.env ~/ntpd-rs.env.bak`.
+Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` (and the `--fix` backups next to it) along with everything else. If you've customized your server list and might reinstall later, back that file up first: `sudo cp /home/pi/.firewalla/config/ntpd-rs.env ~/ntpd-rs.env.bak`.
+
+* * *
+
+## Running the Tests
+
+`tests/run-tests.sh` checks the parts of the script that touch files, packages and firewall rules -- `/etc/hosts` handling, safe writes, `--fix` edits, restart tracking, package checks, rollback hooks and the intercept chain -- against a scratch directory and stub commands. It needs root and changes the `nat` table, so run it in a throwaway container or VM, **not on the Firewalla**:
+
+    sudo tests/run-tests.sh
+
+The `iptables` tests are skipped where the `nat` table isn't available.
 
 * * *
 
