@@ -55,7 +55,8 @@ LOG_FILE="${LOG_DIR}/ntpd-rs-installer.log"
 LOG_MAX_BYTES=1048576
 LEGACY_DEB_FILE="${LOG_DIR}/ntpd-rs_latest.deb"
 POST_MAIN_DIR="${CONFIG_HOME}/post_main.d"
-APT_GET_WRAPPER="/home/pi/firewalla/scripts/apt-get.sh"
+FIREWALLA_HOME_DIR="/home/pi/firewalla"
+APT_GET_WRAPPER="${FIREWALLA_HOME_DIR}/scripts/apt-get.sh"
 TMP_BASE="/tmp"
 
 SYSTEMCTL="/usr/bin/systemctl"
@@ -534,7 +535,7 @@ EOF
     # `apt-get purge -y` also removes every package that depends on these,
     # without asking. Simulate first and only purge if nothing else would go.
     local sim extra
-    if ! sim="$(apt-get -s purge "${to_purge[@]}" 2>&1)"; then
+    if ! sim="$(run_apt -nu -s purge "${to_purge[@]}" 2>&1)"; then
         log "WARNING: apt cannot plan purging ${to_purge[*]}; skipping it (the services stay masked and apt-pinned)."
         return 0
     fi
@@ -548,7 +549,7 @@ EOF
     log "Purging: ${to_purge[*]}..."
     # apt-get.sh can exit non-zero even when apt succeeded, so judge the
     # result by what dpkg reports afterwards, not by the exit code.
-    run_apt purge -y "${to_purge[@]}" || true
+    run_apt -nu purge -y "${to_purge[@]}" || true
     for pkg in "${to_purge[@]}"; do
         if pkg_present "$pkg"; then
             log "WARNING: $pkg is still installed (its service stays masked and apt-pinned)."
@@ -564,12 +565,22 @@ pkg_present() {
     [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" == *" installed" ]]
 }
 
+# Every package change goes through Firewalla's apt-get.sh, never plain
+# apt-get or dpkg: on boxes whose root is a RAM overlay, the wrapper also
+# applies the change to the underlying disk (overlayroot-chroot), and it
+# repairs an interrupted dpkg run (`dpkg --configure -a`) before each call.
+# It finds out which kind of box this is from ${FIREWALLA_HOME}/platform, and
+# `sudo` (this script re-runs itself with it) clears FIREWALLA_HOME -- without
+# it, a package would land only in the overlay and vanish at reboot. Plain
+# apt-get is never used as a fallback for the same reason. Read-only queries
+# (dpkg-query, dpkg-deb, dpkg --print-architecture) don't need the wrapper.
 run_apt() {
-    if [ -x "$APT_GET_WRAPPER" ]; then
-        DEBIAN_FRONTEND=noninteractive "$APT_GET_WRAPPER" "$@"
-    else
-        DEBIAN_FRONTEND=noninteractive apt-get "$@"
+    if [ ! -x "$APT_GET_WRAPPER" ]; then
+        log "ERROR: ${APT_GET_WRAPPER} not found; refusing to change packages with plain apt-get (changes would not survive a reboot)."
+        return 1
     fi
+    FIREWALLA_HOME="${FIREWALLA_HOME:-$FIREWALLA_HOME_DIR}" DEBIAN_FRONTEND=noninteractive \
+        "$APT_GET_WRAPPER" "$@"
 }
 
 # ─────────────────── PACKAGE ──────────────────────
@@ -670,18 +681,6 @@ verify_package() {
     log "Verified ntpd-rs ${version} (sha256 ${actual})."
 }
 
-# A dpkg run that was killed or lost power mid-install leaves packages
-# half-installed, and apt then refuses every install until `dpkg --configure -a`
-# has run -- so without this every later run (every boot) would fail the same way.
-recover_interrupted_dpkg() {
-    local audit
-    audit="$(dpkg --audit 2>/dev/null || true)"
-    [ -n "$audit" ] || return 0
-    log "WARNING: dpkg reports an interrupted package operation; running 'dpkg --configure -a' to recover."
-    DEBIAN_FRONTEND=noninteractive dpkg --force-confold --configure -a >&2 \
-        || log "WARNING: 'dpkg --configure -a' failed; the install below may fail too."
-}
-
 # Records which URL and version were installed, so later runs skip the download.
 # Line 1: URL, line 2: package version.
 record_installed() {
@@ -703,7 +702,8 @@ install_package() {
     verify_package "$deb" "$url" || return 1
 
     want_version="$(dpkg-deb -f "$deb" Version)" || return 1
-    recover_interrupted_dpkg
+    # An install cut off by power loss leaves dpkg half-done; apt-get.sh runs
+    # `dpkg --configure -a` before each attempt, which repairs it.
     for attempt in 1 2 3; do
         log "Install attempt ${attempt}/3..."
         # apt-get.sh can exit non-zero even when apt succeeded, so judge the

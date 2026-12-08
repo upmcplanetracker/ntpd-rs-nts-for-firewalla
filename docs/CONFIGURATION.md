@@ -63,7 +63,8 @@ The script will:
 
 *   **Auto discover** your LAN interfaces: bridges with an IPv4 address (falling back to physical `eth*`/`en*`/`wl*` interfaces if there are none), excluding the WAN (the interface holding the default route), names containing `wan`, `ppp`, `tun`, `wg`, `vpn`, and container bridges (`docker*`, `br-*`, `virbr*`, `lxc*`, `cni*`, `podman*`).
 *   **Auto detect** each LAN interface's IPv4 addresses and its IPv6 ULA (or, if none, global) address, and configure them as listen addresses in `/etc/ntpd-rs/ntp.toml`. The generated config is checked with `ntp-ctl validate` before it is installed.
-*   **Install** `ntpd-rs` 1.x from the official pre-built `.deb`, checksum-verified (and checked to be complete). Downloads are https-only and capped at 5 minutes. If a later download fails (for example, the WAN isn't up yet at boot), the already-installed version is kept and enforcement continues. If an earlier install was cut off (power loss mid-install), the script first runs `dpkg --configure -a` to recover, because apt refuses to install anything until that has run.
+*   **Install** `ntpd-rs` 1.x from the official pre-built `.deb`, checksum-verified (and checked to be complete). Downloads are https-only and capped at 5 minutes. If a later download fails (for example, the WAN isn't up yet at boot), the already-installed version is kept and enforcement continues.
+*   **Use Firewalla's `apt-get.sh` for every package change** -- never plain `apt-get` or `dpkg`. On boxes whose root filesystem is a RAM overlay, the wrapper also applies the change to the underlying disk, so it survives a reboot; it also repairs an install that was cut off (power loss) by running `dpkg --configure -a` first. The script passes `FIREWALLA_HOME` to the wrapper itself, because `sudo` clears it and the wrapper needs it to detect the overlay. If the wrapper is missing, the script refuses to touch packages rather than fall back to plain `apt-get`.
 *   **Mask & Lock** competing NTP services (`chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) via an apt preferences pin, once ntpd-rs is installed.
 *   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/home/pi/.firewalla/config/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
 *   **Apply** `iptables` and `ip6tables` redirect rules in a dedicated `NTPD_RS_INTERCEPT` nat chain, rebuilt on every run, so NTP traffic on all LAN interfaces reaches the local ntpd-rs.
@@ -432,7 +433,7 @@ Firewalla runs the script at boot and whenever its services restart, so a run ca
 
 ### Competing Services Neutralization
 
-Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). It first asks apt what that purge would remove; if it would also remove any other package (something that depends on one of them), the purge is skipped with a warning naming those packages. Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
+Once ntpd-rs is installed, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). It first asks apt, through `apt-get.sh` (a dry run, `-s`), what that purge would remove; if it would also remove any other package (something that depends on one of them), the purge is skipped with a warning naming those packages. Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
 
 ### Hosts File Fix
 
@@ -508,7 +509,7 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --rollback
 
     # 2. Purge the package
-    sudo /home/pi/firewalla/scripts/apt-get.sh purge -y ntpd-rs
+    sudo FIREWALLA_HOME=/home/pi/firewalla /home/pi/firewalla/scripts/apt-get.sh purge -y ntpd-rs
 
     # 3. Delete the remaining files and directories
     #    (the rollback already removed the systemd override)

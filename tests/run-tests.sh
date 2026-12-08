@@ -282,18 +282,32 @@ t_verify_package() (
 t_purge_guard() (
     setup
     ensure_work_dir
-    mkdir -p "${T}/bin"
-    printf '#!/bin/sh\necho "Purg chrony [4.2]"\necho "Remv firewalla-thing [1.0]"\n' > "${T}/bin/apt-get"
-    chmod +x "${T}/bin/apt-get"
-    PATH="${T}/bin:${PATH}"
     SYSTEMCTL=true
     pkg_present() { [ "$1" = "chrony" ]; }
-    run_apt() { echo called > "${T}/apt-called"; }
+    # Stub of Firewalla's apt-get.sh: answers the dry run (-s) from ${T}/sim,
+    # records everything else.
+    run_apt() {
+        echo "$*" >> "${T}/apt-calls"
+        case " $* " in *" -s "*) cat "${T}/sim" ;; esac
+    }
+    printf 'Purg chrony [4.2]\nRemv firewalla-thing [1.0]\n' > "${T}/sim"
     neutralize_conflicts 2>/dev/null
-    check "purge skipped when it would remove another package" [ ! -e "${T}/apt-called" ]
-    printf '#!/bin/sh\necho "Purg chrony:amd64 [4.2]"\n' > "${T}/bin/apt-get"
+    check "dry run goes through the wrapper, without apt-get update" grep -qx -- '-nu -s purge chrony' "${T}/apt-calls"
+    check_fails "purge skipped when it would remove another package" grep -q -- 'purge -y' "${T}/apt-calls"
+    printf 'Purg chrony:amd64 [4.2]\n' > "${T}/sim"
     neutralize_conflicts 2>/dev/null
-    check "purge runs when only our packages go" [ -e "${T}/apt-called" ]
+    check "purge runs when only our packages go" grep -qx -- '-nu purge -y chrony' "${T}/apt-calls"
+)
+
+t_run_apt() (
+    setup
+    APT_GET_WRAPPER="${T}/apt-get.sh"
+    unset FIREWALLA_HOME
+    check_fails "no wrapper: refuses instead of using plain apt-get" run_apt install -y x
+    printf '#!/bin/bash\necho "home=${FIREWALLA_HOME} args=$*"\n' > "$APT_GET_WRAPPER"
+    chmod +x "$APT_GET_WRAPPER"
+    check_eq "wrapper gets FIREWALLA_HOME although sudo cleared it" \
+        "home=/home/pi/firewalla args=install -y x" "$(run_apt install -y x)"
 )
 
 t_hooks_and_lock() (
@@ -446,7 +460,7 @@ fi
 
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
-         t_restart_counter t_installed_marker t_verify_package t_purge_guard \
+         t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt \
          t_hooks_and_lock t_restart_tracking t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
