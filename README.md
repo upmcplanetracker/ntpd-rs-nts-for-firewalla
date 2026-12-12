@@ -55,3 +55,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [Configuring Unbound on Firewalla to use DNS-over-TLS](https://github.com/upmcplanetracker/firewalla-unbound-DoT-config)
 - [Adding huge blocklists to Firewalla via Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists)
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this repository. No thanks needed: I'm not doing this for attention.
