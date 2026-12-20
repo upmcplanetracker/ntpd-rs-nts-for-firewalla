@@ -65,6 +65,13 @@ PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
 # "iface address" lines: the fixed IPv6 addresses this script added (see
 # sync_static_ula), so they can be removed again.
 STATIC_ULA_FILE="${STATE_DIR}/static-ula"
+# The ULA /48 that "auto" mode generated. Under CONFIG_HOME, not STATE_DIR:
+# Firewalla may reset /var at reboot, and a prefix that changed every boot
+# would defeat the point of a fixed address.
+ULA_PREFIX_FILE="${CONFIG_HOME}/ntpd-rs-ipv6-ula-prefix"
+SYS_IPV6_DIR="/proc/sys/net/ipv6/conf"
+# A ULA /48 written as three groups: fd12:3456:789a
+ULA_PREFIX_RE='^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){2}$'
 LEGACY_HEALTH_FILE="${STATE_DIR}/last_health"
 LOCK_FILE="${STATE_DIR}/installer.lock"
 LOG_DIR="/log"
@@ -565,12 +572,16 @@ load_env() {
     : "${NTPD_RS_DEB_URL:=}"
     : "${NTPD_RS_DEB_SHA256:=}"
     : "${NTPD_RS_VERIFY_RESOLVER:=1.1.1.1}"
-    : "${NTPD_RS_IPV6_ULA_PREFIX:=}"
+    # Unset (env files from before this option) and empty both mean "off".
+    : "${NTPD_RS_IPV6_ULA_PREFIX:=off}"
     NTPD_RS_IPV6_ULA_PREFIX="${NTPD_RS_IPV6_ULA_PREFIX,,}"
-    if [ -n "$NTPD_RS_IPV6_ULA_PREFIX" ] \
-       && [[ ! "$NTPD_RS_IPV6_ULA_PREFIX" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){2}$ ]]; then
-        die "NTPD_RS_IPV6_ULA_PREFIX must be a ULA /48 written as three groups, e.g. fd12:3456:789a (got '$NTPD_RS_IPV6_ULA_PREFIX')."
-    fi
+    case "$NTPD_RS_IPV6_ULA_PREFIX" in
+        off|auto) ;;
+        *)
+            [[ "$NTPD_RS_IPV6_ULA_PREFIX" =~ $ULA_PREFIX_RE ]] \
+                || die "NTPD_RS_IPV6_ULA_PREFIX must be \"auto\", \"off\" or a ULA /48 written as three groups, e.g. fd12:3456:789a (got '$NTPD_RS_IPV6_ULA_PREFIX')."
+            ;;
+    esac
     is_ip "$NTPD_RS_VERIFY_RESOLVER" \
         || die "NTPD_RS_VERIFY_RESOLVER must be an IP address (got '$NTPD_RS_VERIFY_RESOLVER')."
     if [ -n "$NTPD_RS_DEB_SHA256" ] && [[ ! "$NTPD_RS_DEB_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
@@ -595,23 +606,36 @@ has_ipv4() {
     grep -q ' inet ' <<<"$($IP -4 -o addr show dev "$1" 2>/dev/null || true)"
 }
 
-# Fixed IPv6 target addresses (opt-in, NTPD_RS_IPV6_ULA_PREFIX). With only an
+# Fixed IPv6 target addresses (NTPD_RS_IPV6_ULA_PREFIX). With only an
 # ISP-delegated address on a LAN interface, a prefix change between runs
 # leaves the IPv6 DNAT pointing at an address the box no longer has. With a
-# prefix set, LAN interface n gets <prefix>:<n>::123/128 -- only for ntpd-rs
-# to listen on and the DNAT to target: noprefixroute adds no route, and
-# clients never learn it (they keep sending to whatever server they use; the
-# DNAT rewrites it). Re-added every run (addresses are lost at reboot and on
+# prefix, LAN interface n gets <prefix>:<n>::123/128 -- only for ntpd-rs to
+# listen on and the DNAT to target: noprefixroute adds no route, and clients
+# never learn it (they keep sending to whatever server they use; the DNAT
+# rewrites it). Re-added every run (addresses are lost at reboot and on
 # Firewalla network restarts, both of which re-run this script). Addresses
 # this script added but no longer wants are removed.
+#   off            nothing is added (and earlier additions are removed)
+#   auto           only for LAN interfaces that have an IPv6 address but no
+#                  ULA of their own, with a prefix generated once and kept
+#   fdXX:XXXX:XXXX that prefix, on every LAN interface
 sync_static_ula() {
-    local iface addr n=0 line want
+    local iface addr n=0 line want mode="${NTPD_RS_IPV6_ULA_PREFIX:-off}" prefix=""
     local -a keep=()
     STATIC_ULA=()
-    if [ -n "${NTPD_RS_IPV6_ULA_PREFIX:-}" ]; then
+    case "$mode" in
+        off)  ;;
+        auto) prefix="$(saved_ula_prefix)"
+              prefix="$(auto_ula_prefix "$prefix")" || mode=off ;;
+        *)    prefix="$mode" ;;
+    esac
+    if [ "$mode" != off ] && [ -n "$prefix" ]; then
         for iface in "${LAN_IFACES[@]}"; do
             n=$((n + 1))
-            addr="${NTPD_RS_IPV6_ULA_PREFIX}:$(printf '%x' "$n")::123"
+            if [ "$mode" = auto ] && ! auto_needs_fixed_addr "$iface" "$prefix"; then
+                continue
+            fi
+            addr="${prefix}:$(printf '%x' "$n")::123"
             if $IP -6 addr replace "${addr}/128" dev "$iface" noprefixroute nodad 2>/dev/null; then
                 STATIC_ULA["$iface"]="$addr"
                 keep+=("${iface} ${addr}")
@@ -638,6 +662,67 @@ sync_static_ula() {
     printf '%s\n' "${keep[@]}" > "${WORK_DIR}/static-ula"
     write_if_changed "$STATIC_ULA_FILE" "${WORK_DIR}/static-ula" 644 \
         || log "WARNING: could not write ${STATIC_ULA_FILE}; --rollback will not know to remove ${keep[*]}."
+}
+
+# Prints the prefix saved by "auto" mode, if there is a valid one.
+saved_ula_prefix() {
+    local p
+    p="$(head -c 64 "$ULA_PREFIX_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+    p="${p,,}"
+    if [[ "$p" =~ $ULA_PREFIX_RE ]]; then
+        printf '%s' "$p"
+    fi
+    return 0
+}
+
+# True if "auto" mode should give LAN interface $1 a fixed address: IPv6 is
+# on, it has a global address, and none of those is a ULA (a ULA is stable
+# already, and is what discover_network prefers). Addresses under our own
+# prefix $2 (from an earlier run) don't count either way.
+auto_needs_fixed_addr() {
+    local iface="$1" prefix="$2" a has_global=0
+    [ "$(cat "${SYS_IPV6_DIR}/${iface}/disable_ipv6" 2>/dev/null || echo 0)" != 1 ] || return 1
+    while read -r a; do
+        a="${a,,}"
+        [ -n "$a" ] || continue
+        [ -z "$prefix" ] || [[ "$a" != "${prefix}:"* ]] || continue
+        [[ "$a" =~ ^f[cd] ]] && return 1
+        has_global=1
+    done < <($IP -6 -o addr show dev "$iface" scope global -tentative -deprecated 2>/dev/null \
+             | awk '{print $4}' | cut -d'/' -f1 || true)
+    [ "$has_global" -eq 1 ]
+}
+
+# Prints the prefix "auto" mode uses: $1 if it is set, otherwise -- only if
+# some LAN interface needs a fixed address -- a new random ULA /48, saved
+# under CONFIG_HOME so it survives reboots. Prints nothing if none is needed.
+# Returns 1 (and prints nothing) if a new prefix couldn't be saved: using one
+# that is forgotten again would change the address on every run.
+auto_ula_prefix() {
+    local prefix="$1" iface hex
+    if [ -z "$prefix" ]; then
+        for iface in "${LAN_IFACES[@]}"; do
+            if auto_needs_fixed_addr "$iface" ""; then
+                prefix="needed"
+                break
+            fi
+        done
+        [ -n "$prefix" ] || return 0
+        hex="$(od -An -N5 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+        prefix="fd${hex:0:2}:${hex:2:4}:${hex:6:4}"
+        if [[ ! "$prefix" =~ $ULA_PREFIX_RE ]]; then
+            log "WARNING: could not generate an IPv6 ULA prefix; the IPv6 intercept uses the interface's own address."
+            return 1
+        fi
+        ensure_work_dir
+        printf '%s\n' "$prefix" > "${WORK_DIR}/ula-prefix"
+        if ! write_if_changed "$ULA_PREFIX_FILE" "${WORK_DIR}/ula-prefix" 644; then
+            log "WARNING: could not save ${ULA_PREFIX_FILE}; the IPv6 intercept uses the interface's own address."
+            return 1
+        fi
+        log "Generated IPv6 ULA prefix ${prefix} (saved in ${ULA_PREFIX_FILE}) for the fixed IPv6 NTP address."
+    fi
+    printf '%s' "$prefix"
 }
 
 # --rollback: removes the fixed IPv6 addresses this script added.
