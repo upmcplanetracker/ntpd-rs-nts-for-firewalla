@@ -596,6 +596,9 @@ load_env() {
     for entry in "${NTPD_RS_INTERCEPT_EXEMPT[@]}"; do
         parse_exempt_entry "$entry" \
             || die "Malformed NTPD_RS_INTERCEPT_EXEMPT entry '$entry' (expected a MAC address aa:bb:cc:dd:ee:ff, an IPv4 or IPv6 address, or an address with /prefix length)."
+        if [[ "$EXEMPT_VAL" == */0 ]]; then
+            log "WARNING: NTPD_RS_INTERCEPT_EXEMPT entry '$entry' matches every ${EXEMPT_KIND} client: the ${EXEMPT_KIND} intercept is effectively off."
+        fi
     done
 
     : "${NTPD_RS_OBSERVATION_PATH:=/run/ntpd-rs/observe}"
@@ -614,6 +617,7 @@ load_env() {
         *)
             [[ "$NTPD_RS_IPV6_ULA_PREFIX" =~ $ULA_PREFIX_RE ]] \
                 || die "NTPD_RS_IPV6_ULA_PREFIX must be \"auto\", \"off\" or a ULA /48 written as three groups, e.g. fd12:3456:789a (got '$NTPD_RS_IPV6_ULA_PREFIX')."
+            NTPD_RS_IPV6_ULA_PREFIX="$(canonical_ula_prefix "$NTPD_RS_IPV6_ULA_PREFIX")"
             ;;
     esac
     is_ip "$NTPD_RS_VERIFY_RESOLVER" \
@@ -654,8 +658,8 @@ has_ipv4() {
 #                  ULA of their own, with a prefix generated once and kept
 #   fdXX:XXXX:XXXX that prefix, on every LAN interface
 sync_static_ula() {
-    local iface addr n=0 line want mode="${NTPD_RS_IPV6_ULA_PREFIX:-off}" prefix=""
-    local -a keep=()
+    local iface addr n line want mode="${NTPD_RS_IPV6_ULA_PREFIX:-off}" prefix=""
+    local -a desired=() keep=()
     STATIC_ULA=()
     case "$mode" in
         off)  ;;
@@ -663,31 +667,44 @@ sync_static_ula() {
               prefix="$(auto_ula_prefix "$prefix")" || mode=off ;;
         *)    prefix="$mode" ;;
     esac
+    # 1. Which addresses this run wants (no changes yet).
     if [ "$mode" != off ] && [ -n "$prefix" ]; then
+        n=0
         for iface in "${LAN_IFACES[@]}"; do
+            # Position in LAN_IFACES, counted before the auto check, so an
+            # interface that doesn't need one doesn't move the others.
             n=$((n + 1))
             if [ "$mode" = auto ] && ! auto_needs_fixed_addr "$iface" "$prefix"; then
                 continue
             fi
-            addr="${prefix}:$(printf '%x' "$n")::123"
-            if $IP -6 addr replace "${addr}/128" dev "$iface" noprefixroute nodad 2>/dev/null; then
-                STATIC_ULA["$iface"]="$addr"
-                keep+=("${iface} ${addr}")
-            else
-                log "WARNING: could not add ${addr} to ${iface}; using its own IPv6 address instead."
-            fi
+            desired+=("${iface} ${prefix}:$(printf '%x' "$n")::123")
         done
     fi
+    # 2. Remove what earlier runs added and this one doesn't want. Before
+    #    adding: a stale entry spelled differently (an older, non-canonical
+    #    prefix) can be the same address, and deleting it after the add
+    #    would remove the address just added.
     if [ -f "$STATIC_ULA_FILE" ]; then
         while read -r iface addr; do
             [ -n "$addr" ] || continue
             want=0
-            for line in "${keep[@]}"; do
+            for line in "${desired[@]}"; do
                 [ "$line" != "${iface} ${addr}" ] || want=1
             done
             [ "$want" -eq 1 ] || $IP -6 addr del "${addr}/128" dev "$iface" 2>/dev/null || true
         done < "$STATIC_ULA_FILE"
     fi
+    # 3. Add (or keep) the wanted ones.
+    for line in "${desired[@]}"; do
+        iface="${line%% *}"
+        addr="${line#* }"
+        if $IP -6 addr replace "${addr}/128" dev "$iface" noprefixroute nodad 2>/dev/null; then
+            STATIC_ULA["$iface"]="$addr"
+            keep+=("$line")
+        else
+            log "WARNING: could not add ${addr} to ${iface}; using its own IPv6 address instead."
+        fi
+    done
     if [ "${#keep[@]}" -eq 0 ]; then
         rm -f -- "$STATIC_ULA_FILE"
         return 0
@@ -698,33 +715,55 @@ sync_static_ula() {
         || log "WARNING: could not write ${STATIC_ULA_FILE}; --rollback will not know to remove ${keep[*]}."
 }
 
+# Prints ULA prefix $1 (already validated) the way `ip` prints addresses:
+# lower case, no leading zeros in a group (fd00:0abc:0000 -> fd00:abc:0).
+# Addresses built from it are compared with `ip` output, so a stored
+# "0abc" would never match the "abc" that `ip` shows.
+canonical_ula_prefix() {
+    local g out="" 
+    local -a groups
+    IFS=: read -r -a groups <<<"${1,,}"
+    for g in "${groups[@]}"; do
+        g="${g#"${g%%[!0]*}"}"
+        out="${out:+${out}:}${g:-0}"
+    done
+    printf '%s' "$out"
+}
+
 # Prints the prefix saved by "auto" mode, if there is a valid one.
 saved_ula_prefix() {
     local p
     p="$(head -c 64 "$ULA_PREFIX_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
     p="${p,,}"
     if [[ "$p" =~ $ULA_PREFIX_RE ]]; then
-        printf '%s' "$p"
+        canonical_ula_prefix "$p"
     fi
     return 0
 }
 
 # True if "auto" mode should give LAN interface $1 a fixed address: IPv6 is
-# on, it has a global address, and none of those is a ULA (a ULA is stable
-# already, and is what discover_network prefers). Addresses under our own
-# prefix $2 (from an earlier run) don't count either way.
+# on and it has no ULA of its own (a ULA is stable already, and is what
+# discover_network prefers). Addresses this script added -- under prefix $2,
+# or listed in STATIC_ULA_FILE from an earlier prefix -- don't count.
+# Before a prefix exists ($2 empty) the interface must also have a global
+# address, so a box without IPv6 never gets one. Once it exists, a missing
+# global address no longer matters: at boot this script often runs before
+# DHCPv6 prefix delegation has finished, and dropping the fixed address then
+# would leave IPv6 NTP unintercepted until the next run.
 auto_needs_fixed_addr() {
-    local iface="$1" prefix="$2" a has_global=0
+    local iface="$1" prefix="$2" a ours="" has_global=0
     [ "$(cat "${SYS_IPV6_DIR}/${iface}/disable_ipv6" 2>/dev/null || echo 0)" != 1 ] || return 1
+    ours="$(awk '{print " " tolower($2) " "}' "$STATIC_ULA_FILE" 2>/dev/null | tr -d '\n' || true)"
     while read -r a; do
         a="${a,,}"
         [ -n "$a" ] || continue
         [ -z "$prefix" ] || [[ "$a" != "${prefix}:"* ]] || continue
+        [[ "$ours" != *" ${a} "* ]] || continue
         [[ "$a" =~ ^f[cd] ]] && return 1
         has_global=1
     done < <($IP -6 -o addr show dev "$iface" scope global -tentative -deprecated 2>/dev/null \
              | awk '{print $4}' | cut -d'/' -f1 || true)
-    [ "$has_global" -eq 1 ]
+    [ -n "$prefix" ] || [ "$has_global" -eq 1 ]
 }
 
 # Prints the prefix "auto" mode uses: $1 if it is set, otherwise -- only if
@@ -744,7 +783,9 @@ auto_ula_prefix() {
         [ -n "$prefix" ] || return 0
         hex="$(od -An -N5 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
         prefix="fd${hex:0:2}:${hex:2:4}:${hex:6:4}"
-        if [[ ! "$prefix" =~ $ULA_PREFIX_RE ]]; then
+        if [[ "$prefix" =~ $ULA_PREFIX_RE ]]; then
+            prefix="$(canonical_ula_prefix "$prefix")"
+        else
             log "WARNING: could not generate an IPv6 ULA prefix; the IPv6 intercept uses the interface's own address."
             return 1
         fi
@@ -765,8 +806,12 @@ remove_static_ula() {
     [ -f "$STATIC_ULA_FILE" ] || return 0
     while read -r iface addr; do
         [ -n "$addr" ] || continue
-        if grep -qF " ${addr}/128 " <<<"$($IP -6 addr show dev "$iface" 2>/dev/null || true)"; then
-            $IP -6 addr del "${addr}/128" dev "$iface" || { log "ERROR: could not remove ${addr} from ${iface}."; rc=1; }
+        # `ip ... to` parses the address, so this works whatever spelling the
+        # state file has (files from older versions may hold leading zeros).
+        $IP -6 addr del "${addr}/128" dev "$iface" 2>/dev/null || true
+        if [ -n "$($IP -6 addr show dev "$iface" to "${addr}/128" 2>/dev/null || true)" ]; then
+            log "ERROR: could not remove ${addr} from ${iface}."
+            rc=1
         fi
     done < "$STATIC_ULA_FILE"
     [ "$rc" -ne 0 ] || rm -f -- "$STATIC_ULA_FILE"

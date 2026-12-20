@@ -490,6 +490,9 @@ db="${T}/addrs"; touch "\$db"
 [ "\$1" = "-6" ] || exit 0
 oneline=0; [ "\$2" = "-o" ] && { oneline=1; shift; }
 [ "\$2" = "addr" ] || exit 0
+# Like the kernel: an address is the same whatever its spelling.
+canon() { sed -E 's/(^|:)0+([0-9a-f])/\1\2/g'; }
+[ "\$3" = show ] || set -- "\$1" "\$2" "\$3" "\$(printf '%s' "\$4" | canon)" "\${@:5}"
 case "\$3" in
     replace) grep -qx "\$6 \$4" "\$db" || echo "\$6 \$4" >> "\$db" ;;
     del)     grep -vx "\$6 \$4" "\$db" > "\$db.n"; mv "\$db.n" "\$db" ;;
@@ -555,11 +558,11 @@ t_ula_auto() (
     local prefix
     prefix="$(cat "$ULA_PREFIX_FILE")"
     check "prefix generated and saved" eval '[[ "$prefix" =~ $ULA_PREFIX_RE ]]'
-    check_eq "only the interface with just an ISP address gets one" "${prefix}:1::123" "${STATIC_ULA[br0]:-}"
+    check_eq "interface with just an ISP address gets one" "${prefix}:1::123" "${STATIC_ULA[br0]:-}"
     check_eq "interface with a ULA untouched" "" "${STATIC_ULA[br1]:-}"
-    check_eq "interface without global IPv6 untouched" "" "${STATIC_ULA[br2]:-}"
+    check_eq "once a prefix exists, no global address needed (DHCPv6-PD boot race)" "${prefix}:3::123" "${STATIC_ULA[br2]:-}"
     check_eq "interface with IPv6 disabled untouched" "" "${STATIC_ULA[br3]:-}"
-    check_eq "one address added" 1 "$(grep -c '::123/128' "${T}/addrs")"
+    check_eq "two addresses added" 2 "$(grep -c '::123/128' "${T}/addrs")"
 
     # Second run: the prefix is kept, and our own address on br0 doesn't
     # count as "has a ULA" (which would remove it again).
@@ -567,20 +570,20 @@ t_ula_auto() (
     sync_static_ula 2>/dev/null
     check_eq "prefix stable across runs" "$prefix" "$(cat "$ULA_PREFIX_FILE")"
     check_eq "address kept on the second run" "${prefix}:1::123" "${STATIC_ULA[br0]:-}"
-    check_eq "not added twice" 1 "$(grep -c '::123/128' "${T}/addrs")"
+    check_eq "not added twice" 2 "$(grep -c '::123/128' "${T}/addrs")"
 
     # The interface later gets a ULA of its own: ours goes away.
     echo "br0 fd00:cccc:dddd::1/64" >> "${T}/addrs"
     STATIC_ULA=()
     sync_static_ula 2>/dev/null
-    check_eq "own ULA appears: fixed address removed" 0 "$(grep -c '::123/128' "${T}/addrs")"
+    check_eq "own ULA appears: fixed address removed from that interface" 0 "$(grep -c '^br0 .*::123/128' "${T}/addrs")"
     check "prefix file kept for later" [ -s "$ULA_PREFIX_FILE" ]
 
     # "off" removes what auto added.
     grep -v 'fd00:cccc' "${T}/addrs" > "${T}/a2"; mv "${T}/a2" "${T}/addrs"
     STATIC_ULA=()
     sync_static_ula 2>/dev/null
-    check_eq "back again" 1 "$(grep -c '::123/128' "${T}/addrs")"
+    check_eq "back again" 1 "$(grep -c '^br0 .*::123/128' "${T}/addrs")"
     NTPD_RS_IPV6_ULA_PREFIX=off
     STATIC_ULA=()
     sync_static_ula 2>/dev/null
@@ -595,6 +598,59 @@ t_ula_auto() (
     STATIC_ULA=()
     sync_static_ula 2>/dev/null
     check_eq "unsaved prefix: nothing added" 0 "$(grep -c '::123/128' "${T}/addrs")"
+)
+
+# Prefixes are stored and compared the way `ip` prints them.
+t_ula_canonical() (
+    setup
+    make_ip_stub
+    check_eq "leading zeros stripped" "fd00:abc:0" "$(canonical_ula_prefix fd00:0ABC:0000)"
+    check_eq "already canonical unchanged" "fd5c:8e2a:b719" "$(canonical_ula_prefix fd5c:8e2a:b719)"
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="fd00:0abc:0def"\n' >> "$ENV_FILE"
+    load_env 2>/dev/null
+    check_eq "explicit prefix canonicalized on load" "fd00:abc:def" "$NTPD_RS_IPV6_ULA_PREFIX"
+    printf 'fd00:0abc:0def\n' > "$ULA_PREFIX_FILE"
+    check_eq "saved auto prefix canonicalized" "fd00:abc:def" "$(saved_ula_prefix)"
+
+    # Upgrade from a version that stored the non-canonical spelling: the
+    # same address must survive the run (it used to be deleted right after
+    # being re-added), and only one copy may exist.
+    LAN_IFACES=(br0)
+    NTPD_RS_IPV6_ULA_PREFIX="fd00:abc:def"
+    echo "br0 fd00:abc:def:1::123/128" > "${T}/addrs"     # kernel spelling
+    echo "br0 fd00:0abc:0def:1::123" > "$STATIC_ULA_FILE"  # old state file spelling
+    sync_static_ula 2>/dev/null
+    check_eq "address present after migrating run" "br0 fd00:abc:def:1::123/128" "$(cat "${T}/addrs")"
+    check_eq "state file now canonical" "br0 fd00:abc:def:1::123" "$(cat "$STATIC_ULA_FILE")"
+
+    # Our own address under an earlier prefix is not "the interface's own ULA".
+    NTPD_RS_IPV6_ULA_PREFIX=auto
+    rm -f "$ULA_PREFIX_FILE"
+    echo "br0 2600:4041:1d8:fa00::1/64" >> "${T}/addrs"
+    check "switching to auto: our old address doesn't block it" auto_needs_fixed_addr br0 ""
+)
+
+# --rollback finds the address however the state file spells it.
+t_ula_rollback_spelling() (
+    setup
+    local calls="${T}/ip.calls"
+    IP="${T}/ip"
+    cat > "$IP" <<EOF
+#!/bin/bash
+echo "\$*" >> "$calls"
+case "\$*" in
+    "-6 addr del fd00:0abc:0def:1::123/128 dev br0") rm -f "${T}/present" ;;
+    *" to fd00:0abc:0def:1::123/128") [ -e "${T}/present" ] && echo "    inet6 fd00:abc:def:1::123/128 scope global" ;;
+esac
+exit 0
+EOF
+    chmod +x "$IP"
+    touch "${T}/present"
+    echo "br0 fd00:0abc:0def:1::123" > "$STATIC_ULA_FILE"
+    check "rollback succeeds with a non-canonical state file" remove_static_ula
+    check "address deleted" [ ! -e "${T}/present" ]
+    check "state file removed" [ ! -e "$STATIC_ULA_FILE" ]
 )
 
 t_ula_modes() (
@@ -688,6 +744,11 @@ t_intercept_exempt() (
     check_eq "no mac match in the kernel: MAC entries dropped, IPs kept" \
         "-s 192.168.1.50 -p udp --dport 123 -j RETURN" "$(exempt_rule_specs ipv4 iptables 2>/dev/null)"
     check "...and it says so" eval 'exempt_rule_specs ipv4 iptables 2>&1 >/dev/null | grep -q "no MAC match"'
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("0.0.0.0/0")\n' >> "$ENV_FILE"
+    (load_env) 2>/dev/null
+    check "/0 exemption warns that the intercept is effectively off" grep -q 'effectively off' "$LOG_FILE"
 
     write_env '  "a.example.org:1.1.1.1"'
     printf 'NTPD_RS_INTERCEPT_EXEMPT=("not-an-address")\n' >> "$ENV_FILE"
@@ -814,7 +875,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"

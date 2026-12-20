@@ -141,6 +141,9 @@ Then run `--update-config`. Exempted devices' NTP traffic skips the redirect and
 
 *   Find a device's MAC with `ip neigh` on the Firewalla, or the Firewalla app. To see who is sending NTS traffic: `sudo tcpdump -ni br0 'udp dst port 123'` (packets of 200+ bytes are NTS; plain NTP is 48).
 *   MAC entries need the iptables `mac` match. If the Firewalla's kernel lacks it, the script logs a warning and ignores MAC entries (use IP addresses instead).
+*   A MAC entry only works for devices on the same network segment as the Firewalla. A device behind another router (or a mesh system in router mode) reaches the Firewalla with that router's MAC: exempt it by IP address, or put the mesh in access-point/bridge mode.
+*   Keep the Firewalla app's own **NTP Intercept** slider off. Firewalla's built-in intercept runs before this script's rules, so with it on, exempted devices are still redirected.
+*   An entry ending in `/0` exempts everyone of that address family; the script accepts it but logs a warning that the intercept is effectively off.
 *   An exempted device is no longer forced onto your Firewalla's time: it will use whatever its own configuration says, including servers you may have wanted blocked.
 *   The rules are saved with the rest of the intercept, so they follow ntpd-rs stopping and starting like the redirect itself.
 
@@ -503,7 +506,7 @@ To avoid that, the script can give the LAN interface a fixed address of its own,
 
 | Value | Meaning |
 |-------|---------|
-| `"auto"` (default in the shipped file) | Only for LAN interfaces that have an IPv6 address but no private (`fc`/`fd`) one, and where IPv6 isn't disabled. A random ULA /48 is generated once and kept in `/home/pi/.firewalla/config/ntpd-rs-ipv6-ula-prefix`. |
+| `"auto"` (default in the shipped file) | For LAN interfaces without a private (`fc`/`fd`) IPv6 address of their own, where IPv6 isn't disabled. A random ULA /48 is generated once, the first time an interface has an ISP (global) IPv6 address, and kept in `/home/pi/.firewalla/config/ntpd-rs-ipv6-ula-prefix`. After that the address is added even while the ISP address is missing (for example at boot, before the ISP has delegated the prefix), so the IPv6 intercept is in place from the start. |
 | `"off"` | Add nothing; use the interface's own IPv6 address, as before this option existed. Also what an env file without the variable does. |
 | `"fd12:3456:789a"` | Your own ULA /48 (three groups starting with `fd`), used on every LAN interface. |
 
