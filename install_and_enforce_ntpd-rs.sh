@@ -22,6 +22,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]] && [ "${EUID}" -ne 0 ]; then
     exec sudo "$0" "$@"
 fi
 
+# Output of ip, dig, openssl, apt and ntp-ctl is parsed below; a localized
+# message would silently change what the parsers see.
+export LC_ALL=C
+
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
@@ -47,6 +51,17 @@ RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
 # Exists while a config change has been written but ntpd-rs not yet restarted
 # on it, so a run that dies in between still restarts it next time.
 PENDING_RESTART_FILE="${STATE_DIR}/restart_pending"
+# Copy of the last ntp.toml ntpd-rs started on, for when a failed start has no
+# copy from the current run to go back to (see restore_previous_config).
+LAST_GOOD_CONFIG="${STATE_DIR}/ntp.toml.last-good"
+# iptables-restore payloads of the intercept chain; the unit drop-in reloads
+# them when ntpd-rs starts (the chain is flushed whenever it stops).
+INTERCEPT_V4_FILE="${STATE_DIR}/intercept.v4"
+INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
+# Packages whose purge was skipped or failed, with their versions; the purge
+# (and the apt-get update that apt-get.sh runs first) is not retried until
+# this changes.
+PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
 LEGACY_HEALTH_FILE="${STATE_DIR}/last_health"
 LOCK_FILE="${STATE_DIR}/installer.lock"
 LOG_DIR="/log"
@@ -101,6 +116,10 @@ POOL_PROBE_LIMIT=4
 # are written into ntp.toml and /etc/hosts, so they are kept strictly shaped.
 HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
 
+# The only variables taken from the env file (see load_env).
+ENV_VARS=(NTPD_RS_NTS_SERVERS NTPD_RS_NTS_POOLS NTPD_RS_OBSERVATION_PATH NTPD_RS_VERSION
+          NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER)
+
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
 
@@ -117,12 +136,18 @@ TMP_FILES=()              # temp files next to their targets; removed on exit
 LAN_IFACES=()             # interfaces we serve + intercept on
 LAN_V4_ADDRS=()           # every IPv4 address on those interfaces
 declare -A LAN_V6_TARGET  # iface -> IPv6 address we listen on / DNAT to
+# 1 once a run may change the intercept or the daemon: a failed exit then
+# removes the intercept if ntpd-rs isn't running (see cleanup).
+FAIL_OPEN=0
+DNS_OK=1                  # 0: NTPD_RS_VERIFY_RESOLVER does not answer
 
 # ─────────────────── LOGGING / CLEANUP ──────────────────────
 # Logs go to stderr (never stdout) so they can't leak into $(...) captures.
 log() {
     local msg
-    msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+    # With the UTC offset: the clock may be stepped by ntpd-rs itself, and
+    # local times repeat at the end of DST.
+    msg="[$(date '+%Y-%m-%d %H:%M:%S %z')] $*"
     printf '%s\n' "$msg" >&2
     printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
 }
@@ -142,7 +167,40 @@ cleanup() {
     fi
     if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne "$EXIT_SOURCES_NEED_FIX" ]; then
         log "Script exited with error code ${exit_code}."
+        fail_open
     fi
+}
+
+# Fail open: after a failed run, LAN NTP must not stay redirected to an
+# ntpd-rs that isn't running (a failed start, an upgrade cut short, a
+# restart budget used up). Without the intercept, clients reach their own
+# servers again; the next successful run puts it back.
+fail_open() {
+    local svc
+    [ "$FAIL_OPEN" -eq 1 ] || return 0
+    svc="${NTPD_SERVICE:-$(find_ntpd_service_name)}"
+    if ! $SYSTEMCTL is-active --quiet "$svc" 2>/dev/null; then
+        log "ERROR: ${svc} is not running; turning the NTP intercept off so LAN clients can reach other time servers."
+        intercept_off
+        # Fresh box: the unit's Conflicts= stopped timesyncd when ntpd-rs was
+        # started, but neutralize_conflicts hasn't masked it yet. Bring it back
+        # so the box isn't left without any time sync.
+        if [ "$($SYSTEMCTL is-enabled systemd-timesyncd.service 2>/dev/null || true)" != "masked" ] \
+           && $SYSTEMCTL start systemd-timesyncd.service 2>/dev/null; then
+            log "Started systemd-timesyncd in the meantime."
+        fi
+    fi
+}
+
+# Empties the intercept chains but keeps the PREROUTING jumps and the saved
+# payloads, so the unit's ExecStartPost turns the intercept back on as soon as
+# ntpd-rs runs again. The unit's ExecStopPost does the same.
+intercept_off() {
+    local tool
+    for tool in "$IPTABLES" "$IP6TABLES"; do
+        remove_legacy_rules "$tool"
+        ipt "$tool" -t nat -F "$NAT_CHAIN" >/dev/null 2>&1 || true
+    done
 }
 
 # Keeps the log from growing without bound on Firewalla's small /log partition.
@@ -229,10 +287,26 @@ write_if_changed() {
         mark_restart_pending || return 1
     fi
     if ! mv -fT -- "$new" "$target"; then
-        # rename(2) fails on a bind-mounted file; an in-place write is the only option.
-        rm -f -- "$new"
+        # rename(2) fails on a bind-mounted file; an in-place write is the only
+        # option. Keep the old content in $new so a failed write (disk full)
+        # can be undone instead of leaving the target truncated.
         log "WARNING: could not replace ${target} atomically; writing it in place."
-        cat -- "$src" > "$target" && chmod "$mode" "$target" || return 1
+        local had_target=0
+        if [ -e "$target" ]; then
+            had_target=1
+            if ! cat -- "$target" > "$new"; then
+                rm -f -- "$new"
+                log "ERROR: could not save a copy of ${target}; it was left unchanged."
+                return 1
+            fi
+        fi
+        if ! { cat -- "$src" > "$target" && chmod "$mode" "$target"; }; then
+            [ "$had_target" -eq 0 ] || cat -- "$new" > "$target" || true
+            rm -f -- "$new"
+            log "ERROR: could not write ${target} in place; its previous content was put back."
+            return 1
+        fi
+        rm -f -- "$new"
     fi
     WRITE_CHANGED=1
 }
@@ -257,7 +331,9 @@ ipt() {
 is_ipv4() {
     local octet
     local -a octets
-    [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+    # No leading zeros: glibc's /etc/hosts parser (inet_pton) rejects them and
+    # silently skips the line, so the pin would quietly become a DNS lookup.
+    [[ "$1" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
     IFS=. read -r -a octets <<<"$1"
     for octet in "${octets[@]}"; do
         [ "$((10#$octet))" -le 255 ] || return 1
@@ -374,6 +450,46 @@ sources_summary() {
     printf '%s' "$out"
 }
 
+# Prints one "declare -g..." line per ENV_VARS variable that env file $1
+# sets, then "#END". The file is sourced in a child shell, so nothing in it
+# (an `exit`, `set +e`, `cd`, a variable that happens to share a name with one
+# of this script's) can change how this script runs; only the listed
+# variables come back. readonly/export/nameref attributes are dropped.
+# shellcheck disable=SC2016  # expanded by the child shell
+read_env_file() {
+    bash -c '
+        set -e
+        source "$1" >/dev/null
+        shift
+        for v; do
+            d="$(declare -p "$v" 2>/dev/null)" || continue
+            f="${d#declare -}"
+            f="${f%% *}"
+            rest="${d#declare -"$f" }"
+            f="${f//[-rxn]/}"
+            printf "declare -g%s %s\n" "${f:+$f}" "$rest"
+        done
+        printf "#END\n"
+    ' _ "$1" "${ENV_VARS[@]}"
+}
+
+# Loads ENV_VARS from env file $1 into this shell (see read_env_file). A file
+# that fails to source, or stops early (`exit`), is an error whose message goes
+# to the log, not only to the terminal.
+import_env_file() {
+    local file="$1" decls err line
+    ensure_work_dir
+    err="${WORK_DIR}/env.err"
+    if ! decls="$(read_env_file "$file" 2>"$err")" || [[ "$decls" != *"#END" ]]; then
+        while IFS= read -r line; do
+            log "  ${line}"
+        done < "$err"
+        die "$file did not load cleanly (see above); it must only assign variables."
+    fi
+    unset "${ENV_VARS[@]}"
+    eval "${decls%"#END"}"
+}
+
 load_env() {
     if [ ! -f "$ENV_FILE" ] && [ -f "$LEGACY_ENV_FILE" ]; then
         log "WARNING: using $LEGACY_ENV_FILE, which Firewalla deletes at reboot. Move it: sudo mv $LEGACY_ENV_FILE $ENV_FILE"
@@ -397,8 +513,7 @@ load_env() {
         die "$ENV_FILE has Windows (CRLF) line endings. Fix with: sudo sed -i 's/\\r\$//' $ENV_FILE"
     fi
 
-    # shellcheck source=ntpd-rs.env
-    source "$ENV_FILE"
+    import_env_file "$ENV_FILE"
 
     # Both lists are optional on their own, but together need at least one source.
     ensure_array_var NTPD_RS_NTS_SERVERS
@@ -453,13 +568,22 @@ is_excluded_iface() {
 }
 
 has_ipv4() {
-    $IP -4 -o addr show dev "$1" 2>/dev/null | grep -q ' inet '
+    # Not a pipe into grep -q: under pipefail, grep exiting early can fail the
+    # pipeline (SIGPIPE) and drop a LAN interface.
+    grep -q ' inet ' <<<"$($IP -4 -o addr show dev "$1" 2>/dev/null || true)"
+}
+
+# Interfaces holding an IPv4 default route in routing table $1 ("main" or
+# "all"), space-separated.
+default_route_ifaces() {
+    { $IP -4 route show default table "$1" 2>/dev/null || true; } \
+        | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u | tr '\n' ' '
 }
 
 # Populates LAN_IFACES, LAN_V4_ADDRS and LAN_V6_TARGET.
 discover_network() {
     local wan_ifaces iface addr v6
-    wan_ifaces="$($IP -4 route show default 2>/dev/null | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u | tr '\n' ' ')"
+    wan_ifaces="$(default_route_ifaces main)"
 
     LAN_IFACES=()
     for iface in $($IP -o link show type bridge 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1); do
@@ -468,6 +592,10 @@ discover_network() {
         fi
     done
     if [ "${#LAN_IFACES[@]}" -eq 0 ]; then
+        # Plain NICs are where a WAN hides: also count default routes from
+        # Firewalla's policy tables (the main table may have none, e.g. while
+        # the WAN is still coming up), so a WAN NIC is never served/intercepted.
+        wan_ifaces="${wan_ifaces} $(default_route_ifaces all)"
         for iface in $($IP -o link show 2>/dev/null | awk -F': ' '$2 ~ /^(eth|en|wl)/ {print $2}' | cut -d'@' -f1); do
             if ! is_excluded_iface "$iface" "$wan_ifaces" && has_ipv4 "$iface"; then
                 LAN_IFACES+=("$iface")
@@ -530,12 +658,28 @@ EOF
             to_purge+=("$pkg")
         fi
     done
-    [ "${#to_purge[@]}" -gt 0 ] || return 0
+    if [ "${#to_purge[@]}" -eq 0 ]; then
+        rm -f -- "$PURGE_MEMO_FILE"
+        return 0
+    fi
+
+    # A purge that was skipped or failed before would only be skipped or fail
+    # again, after another apt-get update (apt-get.sh runs one per call), on
+    # every boot. Retry only once the installed versions change.
+    local memo
+    memo="$(for pkg in "${to_purge[@]}"; do
+                printf '%s=%s\n' "$pkg" "$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
+            done)"
+    if [ -f "$PURGE_MEMO_FILE" ] && [ "$(cat "$PURGE_MEMO_FILE" 2>/dev/null)" = "$memo" ]; then
+        log "Purge of ${to_purge[*]} was skipped or failed before; not retrying until those packages change (they stay masked and apt-pinned)."
+        return 0
+    fi
 
     # `apt-get purge -y` also removes every package that depends on these,
     # without asking. Simulate first and only purge if nothing else would go.
     local sim extra
     if ! sim="$(run_apt -nu -s purge "${to_purge[@]}" 2>&1)"; then
+        # Not remembered: this can be transient (apt lock, network).
         log "WARNING: apt cannot plan purging ${to_purge[*]}; skipping it (the services stay masked and apt-pinned)."
         return 0
     fi
@@ -543,6 +687,7 @@ EOF
         | grep -vxF -f <(printf '%s\n' "${to_purge[@]}") | sort -u | tr '\n' ' ' || true)"
     if [ -n "$extra" ]; then
         log "WARNING: purging ${to_purge[*]} would also remove: ${extra% }. Skipping the purge (the services stay masked and apt-pinned)."
+        save_purge_memo "$memo"
         return 0
     fi
 
@@ -550,13 +695,29 @@ EOF
     # apt-get.sh can exit non-zero even when apt succeeded, so judge the
     # result by what dpkg reports afterwards, not by the exit code.
     run_apt -nu purge -y "${to_purge[@]}" || true
+    local left=0
     for pkg in "${to_purge[@]}"; do
         if pkg_present "$pkg"; then
             log "WARNING: $pkg is still installed (its service stays masked and apt-pinned)."
+            left=1
         else
             log "Purged $pkg."
         fi
     done
+    if [ "$left" -eq 1 ]; then
+        save_purge_memo "$memo"
+    else
+        rm -f -- "$PURGE_MEMO_FILE"
+    fi
+}
+
+# Records the package=version list of a purge that was skipped or failed.
+save_purge_memo() {
+    ensure_work_dir
+    if ! { printf '%s\n' "$1" > "${WORK_DIR}/purge-memo" \
+           && write_if_changed "$PURGE_MEMO_FILE" "${WORK_DIR}/purge-memo" 644; }; then
+        log "WARNING: could not write ${PURGE_MEMO_FILE}; the purge will be retried next run."
+    fi
 }
 
 # True if a package's files are on disk (installed, or marked for removal but
@@ -867,7 +1028,7 @@ apply_ntp_config() {
 
 apply_unit_override() {
     local dir="${SYSTEMD_DIR}/${NTPD_SERVICE}.service.d" tmp="${WORK_DIR}/override.conf"
-    cat > "$tmp" <<'EOF'
+    cat > "$tmp" <<EOF
 [Unit]
 Conflicts=chrony.service chronyd.service ntp.service ntpsec.service systemd-timesyncd.service
 
@@ -877,6 +1038,15 @@ RuntimeDirectory=ntpd-rs
 # Firewalla service restarts, so let systemd recover crashes in between.
 Restart=on-failure
 RestartSec=10s
+# LAN NTP is intercepted only while ntpd-rs runs: the chains are emptied
+# whenever it stops (crash included) and reloaded from what the last run of
+# ${CANONICAL_NAME} saved when it starts. "+" runs these as root whatever
+# User= the upstream unit sets; "-" ignores failures (no saved rules yet, no
+# IPv6 nat table).
+ExecStartPost=-+${IPTABLES_RESTORE} -w ${IPT_WAIT_SECONDS} --noflush ${INTERCEPT_V4_FILE}
+ExecStartPost=-+${IP6TABLES_RESTORE} -w ${IPT_WAIT_SECONDS} --noflush ${INTERCEPT_V6_FILE}
+ExecStopPost=-+${IPTABLES} -w ${IPT_WAIT_SECONDS} -t nat -F ${NAT_CHAIN}
+ExecStopPost=-+${IP6TABLES} -w ${IPT_WAIT_SECONDS} -t nat -F ${NAT_CHAIN}
 EOF
     write_if_changed "${dir}/override.conf" "$tmp" 644
     if [ "$WRITE_CHANGED" -eq 1 ]; then
@@ -912,16 +1082,21 @@ remove_legacy_rules() {
 # failure or an interrupted run never leaves the chain half-built. "--noflush"
 # keeps the rest of the table; the ":CHAIN" line creates or empties our chain.
 # Falls back to flush + append where iptables-restore can't be used.
+nat_payload() {
+    local spec
+    printf '*nat\n:%s - [0:0]\n' "$NAT_CHAIN"
+    for spec in "$@"; do
+        printf -- '-A %s %s\n' "$NAT_CHAIN" "$spec"
+    done
+    printf 'COMMIT\n'
+}
+
 fill_nat_chain() {
-    local tool="$1" restore="$2" spec rules=""
+    local tool="$1" restore="$2" spec
     local -a args
     shift 2
-    for spec in "$@"; do
-        rules+="-A ${NAT_CHAIN} ${spec}"$'\n'
-    done
     if [ -x "$restore" ] \
-       && printf '*nat\n:%s - [0:0]\n%sCOMMIT\n' "$NAT_CHAIN" "$rules" \
-          | "$restore" -w "$IPT_WAIT_SECONDS" --noflush >/dev/null; then
+       && nat_payload "$@" | "$restore" -w "$IPT_WAIT_SECONDS" --noflush >/dev/null; then
         return 0
     fi
     log "NOTE: $(basename "$restore") unavailable or failed; rebuilding ${NAT_CHAIN} rule by rule."
@@ -938,12 +1113,26 @@ fill_nat_chain() {
 # Fills the chain first (a jump to a missing chain is an error), then makes
 # sure PREROUTING jumps to it exactly once.
 install_nat_chain() {
-    local tool="$1" restore="$2"
-    shift 2
+    local tool="$1" restore="$2" saved="$3"
+    shift 3
     remove_legacy_rules "$tool"
     fill_nat_chain "$tool" "$restore" "$@"
     ipt "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1 \
         || ipt "$tool" -t nat -A PREROUTING -j "$NAT_CHAIN" >/dev/null
+    save_nat_payload "$saved" "$@"
+}
+
+# Saves the chain contents for the unit's ExecStartPost. Best effort: without
+# the file, a crash-restart between runs leaves the intercept off (fail open)
+# until the next run.
+save_nat_payload() {
+    local saved="$1" tmp
+    shift
+    ensure_work_dir
+    tmp="${WORK_DIR}/$(basename -- "$saved")"
+    if ! { nat_payload "$@" > "$tmp" && write_if_changed "$saved" "$tmp" 600; }; then
+        log "WARNING: could not save ${saved}; after a crash ntpd-rs restarts without the intercept until the next run."
+    fi
 }
 
 apply_intercept_rules() {
@@ -953,10 +1142,11 @@ apply_intercept_rules() {
         log "IPv4 intercept on ${iface} -> local ntpd-rs"
         specs+=("-i ${iface} -p udp --dport 123 -j REDIRECT --to-ports 123")
     done
-    install_nat_chain "$IPTABLES" "$IPTABLES_RESTORE" "${specs[@]}"
+    install_nat_chain "$IPTABLES" "$IPTABLES_RESTORE" "$INTERCEPT_V4_FILE" "${specs[@]}"
 
     if ! ipt "$IP6TABLES" -t nat -S PREROUTING &>/dev/null; then
         log "WARNING: ip6tables nat table unavailable; IPv6 NTP is not intercepted."
+        rm -f -- "$INTERCEPT_V6_FILE"
         return 0
     fi
     # IPv6 uses DNAT to the exact address ntpd-rs listens on: REDIRECT would
@@ -967,13 +1157,15 @@ apply_intercept_rules() {
         log "IPv6 intercept on ${iface} -> [${LAN_V6_TARGET[$iface]}]:123"
         specs+=("-i ${iface} -p udp --dport 123 -j DNAT --to-destination [${LAN_V6_TARGET[$iface]}]:123")
     done
-    install_nat_chain "$IP6TABLES" "$IP6TABLES_RESTORE" "${specs[@]}"
+    install_nat_chain "$IP6TABLES" "$IP6TABLES_RESTORE" "$INTERCEPT_V6_FILE" "${specs[@]}"
 }
 
 # Removes every intercept rule. Best effort; returns 1 if any rule is still
 # there afterwards (so --rollback can say so instead of claiming success).
 remove_intercept_rules() {
     local tool left=0
+    # First, so a restart of ntpd-rs can't put the rules back.
+    rm -f -- "$INTERCEPT_V4_FILE" "$INTERCEPT_V6_FILE" || left=1
     for tool in "$IPTABLES" "$IP6TABLES"; do
         ipt "$tool" -t nat -S PREROUTING &>/dev/null || continue   # no nat table (IPv6)
         remove_legacy_rules "$tool"
@@ -985,7 +1177,7 @@ remove_intercept_rules() {
         ipt "$tool" -t nat -F "$NAT_CHAIN" >/dev/null 2>&1 || true
         ipt "$tool" -t nat -X "$NAT_CHAIN" >/dev/null 2>&1 || true
         if ipt "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1 \
-           || ipt "$tool" -t nat -S PREROUTING 2>/dev/null | grep -qE "$LEGACY_RULE_RE"; then
+           || grep -qE "$LEGACY_RULE_RE" <<<"$(ipt "$tool" -t nat -S PREROUTING 2>/dev/null || true)"; then
             log "ERROR: $(basename "$tool") still has NTP intercept rules; remove them by hand: $(basename "$tool") -t nat -D PREROUTING -j ${NAT_CHAIN}"
             left=1
         fi
@@ -1110,7 +1302,17 @@ VERIFY_POOL_PROBLEMS=0  # failing pools; reported only, never edited by --fix
 # NTS key exchange on ip:4460 with the hostname as SNI. Passes only if the
 # certificate verifies for that hostname AND the server agrees to ntske/1 --
 # a plain TLS endpoint (or the wrong host) is not enough. Sets PROBE_REASON.
+# A probe that got no answer at all is tried once more: one lost packet must
+# not get a working server commented out by --fix.
 nts_ke_probe() {
+    nts_ke_probe_once "$1" "$2" && return 0
+    case "$PROBE_REASON" in
+        "no response"*) nts_ke_probe_once "$1" "$2" ;;
+        *) return 1 ;;
+    esac
+}
+
+nts_ke_probe_once() {
     local ip="$1" host="$2" target out
     if [[ "$ip" == *:* ]]; then
         target="[${ip}]:${NTS_KE_PORT}"
@@ -1138,20 +1340,54 @@ nts_ke_probe() {
 # Current A/AAAA addresses for a name from NTPD_RS_VERIFY_RESOLVER (one per line).
 # Asking a public resolver directly bypasses this box's DNS, which would just
 # return the /etc/hosts pins.
+# Returns 2 (printing nothing) if a query got no answer at all, so a timeout
+# is never mistaken for "name does not resolve".
 resolve_host() {
-    local host="$1" type
+    local host="$1" type out rc=0 lost=0
     local addr
-    command -v dig &>/dev/null || return 0
+    dns_usable || return 0
     for type in A AAAA; do
+        out="$(dig +short +time=3 +tries=2 "$host" "$type" "@${NTPD_RS_VERIFY_RESOLVER}" 2>/dev/null)" || rc=$?
+        # dig exits 9 when the server never answered.
+        [ "$rc" -ne 9 ] || lost=1
+        rc=0
         # +short also prints CNAME targets; keep the addresses only.
         while read -r addr; do
             is_ip "$addr" && printf '%s\n' "$addr"
-        done < <(dig +short +time=3 +tries=1 "$host" "$type" "@${NTPD_RS_VERIFY_RESOLVER}" 2>/dev/null || true)
+        done <<<"$out"
     done
+    [ "$lost" -eq 0 ] || return 2
+    return 0
+}
+
+# Fills array $1 with resolve_host $2. Returns 2 if the lookup timed out.
+resolve_into() {
+    local -n _dest="$1"
+    local out rc=0
+    out="$(resolve_host "$2")" || rc=$?
+    _dest=()
+    [ -z "$out" ] || mapfile -t _dest <<<"$out"
+    if [ "$rc" -eq 2 ] && [ "${#_dest[@]}" -eq 0 ]; then
+        return 2
+    fi
     return 0
 }
 
 have_dig() { command -v dig &>/dev/null; }
+
+# dig is there and NTPD_RS_VERIFY_RESOLVER answers (see check_resolver).
+dns_usable() { have_dig && [ "$DNS_OK" -eq 1 ]; }
+
+# Without an answering resolver every name "fails to resolve"; that must not
+# turn into dead servers.
+check_resolver() {
+    DNS_OK=1
+    have_dig || return 0
+    if ! dig +time=3 +tries=2 . NS "@${NTPD_RS_VERIFY_RESOLVER}" >/dev/null 2>&1; then
+        DNS_OK=0
+        log "WARNING: resolver ${NTPD_RS_VERIFY_RESOLVER} does not answer; names are not checked: unpinned servers and pools are skipped and no pinned IP is replaced."
+    fi
+}
 
 # First nameserver in /etc/resolv.conf: the resolver ntpd-rs itself uses for
 # SRV lookups (hickory reads resolv.conf). Empty if none can be found.
@@ -1203,8 +1439,11 @@ verify_pool() {
 
     if [ "$POOL_SRV" = "false" ]; then
         label="pool ${name} (no SRV)"
-        if ! have_dig; then log "  SKIP   ${label} (needs dig)"; return 0; fi
-        mapfile -t ips < <(resolve_host "$name")
+        if ! dns_usable; then log "  SKIP   ${label} (needs dig and an answering resolver)"; return 0; fi
+        if ! resolve_into ips "$name"; then
+            log "  SKIP   ${label} (DNS lookup timed out)"
+            return 0
+        fi
         if [ "${#ips[@]}" -eq 0 ]; then
             pool_problem "$label" "name does not resolve"
             return 0
@@ -1221,7 +1460,7 @@ verify_pool() {
     fi
 
     label="pool ${name} (SRV _ntske._tcp.${name})"
-    if ! have_dig; then log "  SKIP   ${label} (needs dig)"; return 0; fi
+    if ! dns_usable; then log "  SKIP   ${label} (needs dig and an answering resolver)"; return 0; fi
     mapfile -t targets < <(srv_targets "$name" "$NTPD_RS_VERIFY_RESOLVER")
     if [ "${#targets[@]}" -eq 0 ]; then
         pool_problem "$label" "no SRV records via ${NTPD_RS_VERIFY_RESOLVER}"
@@ -1231,8 +1470,8 @@ verify_pool() {
     for tgt in "${targets[@]}"; do
         [ "$tried" -lt "$POOL_PROBE_LIMIT" ] || break
         tried=$((tried + 1))
-        mapfile -t ips < <(resolve_host "$tgt")
         last_reason="${tgt}: does not resolve"
+        resolve_into ips "$tgt" || last_reason="${tgt}: DNS lookup timed out"
         for ip in "${ips[@]}"; do
             if nts_ke_probe "$ip" "$tgt"; then
                 ok=$((ok + 1))
@@ -1272,7 +1511,7 @@ verify_pool() {
 # Returns 0 if all are fine, EXIT_SOURCES_NEED_FIX if any is stale, dead or a
 # failing pool, 2 if the check can't run (openssl missing).
 verify_sources() {
-    local entry host ip addr found note pinned_reason total problems
+    local entry host ip addr found note pinned_reason total problems dns_lost
     local -a dns_ips
     VERIFY_ACTIONS=()
     VERIFY_USABLE=0
@@ -1283,18 +1522,25 @@ verify_sources() {
     fi
     have_dig \
         || log "NOTE: dig not found; only pinned IPs are tested, stale IPs can't be replaced, and unpinned servers and pools are skipped."
+    check_resolver
 
     log "Checking $(sources_summary) (DNS via ${NTPD_RS_VERIFY_RESOLVER}, NTS-KE on port ${NTS_KE_PORT})..."
     for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
         parse_server_entry "$entry"
         host="$SERVER_HOST"
         ip="$SERVER_IP"
-        mapfile -t dns_ips < <(resolve_host "$host")
+        # A timed-out lookup is "unknown", never "does not resolve".
+        dns_lost=0
+        resolve_into dns_ips "$host" || dns_lost=1
 
         # Unpinned: ntpd-rs uses whatever DNS returns, so test exactly that.
         if [ -z "$ip" ]; then
-            if ! have_dig; then
-                log "  SKIP   ${host} (not pinned; needs dig)"
+            if ! dns_usable; then
+                log "  SKIP   ${host} (not pinned; needs dig and an answering resolver)"
+                continue
+            fi
+            if [ "$dns_lost" -eq 1 ]; then
+                log "  SKIP   ${host} (not pinned; DNS lookup timed out)"
                 continue
             fi
             found=""
@@ -1345,7 +1591,10 @@ verify_sources() {
             log "  STALE  ${host} ${ip} -> ${found} (pinned IP: ${pinned_reason})"
         else
             if [ "${#dns_ips[@]}" -eq 0 ]; then
-                pinned_reason="${pinned_reason}; name does not resolve"
+                # Only a real answer says the name is gone.
+                if dns_usable && [ "$dns_lost" -eq 0 ]; then
+                    pinned_reason="${pinned_reason}; name does not resolve"
+                fi
             elif [ "${#dns_ips[@]}" -gt 1 ] || [ "${dns_ips[0]}" != "$ip" ]; then
                 pinned_reason="${pinned_reason}; DNS addresses ${dns_ips[*]} fail too"
             fi
@@ -1536,12 +1785,19 @@ apply_source_fixes() {
 # A config that passes `ntp-ctl validate` can still fail at start (an address
 # it can't bind, say). Put the previous ntp.toml back so the box keeps a
 # working time service; the next run tries the new config again.
+# Falls back to the last config ntpd-rs started on when this run has no copy
+# of its own: an earlier run that wrote the new config and died before the
+# restart leaves the file looking unchanged now.
 restore_previous_config() {
-    if [ -z "$PREV_NTP_CONFIG" ] || [ ! -f "$PREV_NTP_CONFIG" ]; then
-        return 0
+    local prev="$PREV_NTP_CONFIG"
+    if [ -z "$prev" ] || [ ! -f "$prev" ]; then
+        prev="$LAST_GOOD_CONFIG"
+        if [ ! -f "$prev" ] || cmp -s -- "$prev" "$NTPD_CONFIG"; then
+            return 0
+        fi
     fi
     log "Restoring the previous ${NTPD_CONFIG}..."
-    if write_if_changed "$NTPD_CONFIG" "$PREV_NTP_CONFIG" 644 && $SYSTEMCTL restart "$NTPD_SERVICE"; then
+    if write_if_changed "$NTPD_CONFIG" "$prev" 644 && $SYSTEMCTL restart "$NTPD_SERVICE"; then
         log "$NTPD_SERVICE is running on the previous configuration."
         rm -f "$PENDING_RESTART_FILE"
     else
@@ -1552,6 +1808,7 @@ restore_previous_config() {
 # Shared by the default mode, --update-config and --verify-sources --fix.
 apply_and_enforce() {
     ensure_work_dir
+    FAIL_OPEN=1
     NTPD_SERVICE="$(find_ntpd_service_name)"
     log "Using systemd unit: ${NTPD_SERVICE}.service"
 
@@ -1580,6 +1837,14 @@ apply_and_enforce() {
     else
         run_health_check
     fi
+
+    # Never point LAN NTP at a daemon that isn't running (restart budget used
+    # up, a failed health restart): exit non-zero and let fail_open turn the
+    # intercept off.
+    $SYSTEMCTL is-active --quiet "$NTPD_SERVICE" \
+        || die "$NTPD_SERVICE is not running; NTP intercept not enabled. See 'journalctl -u $NTPD_SERVICE'."
+    write_if_changed "$LAST_GOOD_CONFIG" "$NTPD_CONFIG" 644 \
+        || log "WARNING: could not save ${LAST_GOOD_CONFIG}."
 
     apply_intercept_rules
     rm -f "$LEGACY_IFACE_FILE" "$LEGACY_HEALTH_FILE" "$LEGACY_DEB_FILE"
@@ -1613,10 +1878,16 @@ mode_enforce() {
     discover_network
     url="$(resolve_package_url "$cli_url")"
     validate_url "$url"
-    # Install first: if that fails on a fresh box, the stock time service keeps running.
+    # Arm fail-open before the package step: a half-done upgrade can stop
+    # ntpd-rs while an intercept from an earlier run is still in place.
+    FAIL_OPEN=1
+    # Install, then start ntpd-rs, and only then mask the stock time services:
+    # if the install or the first start fails on a fresh box, the stock
+    # service keeps the time. The unit's Conflicts= stops them as ntpd-rs
+    # starts, so they never compete for port 123.
     ensure_package "$url"
-    neutralize_conflicts
     apply_and_enforce
+    neutralize_conflicts
     release_lock
     if [ "$INTERACTIVE" -eq 1 ]; then
         # Warnings only: never rewrite the env file during an install.
@@ -1796,10 +2067,12 @@ main() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
     mkdir -p "$LOG_DIR" "$STATE_DIR"
-    rotate_log
 
-    log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
+    # Rotate under the lock: two runs rotating at once would replace .1 with
+    # an almost empty log and lose the older history.
     [ "$mode" = "verify" ] || acquire_lock "$mode"
+    rotate_log
+    log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
     case "$mode" in
         enforce)  mode_enforce "$cli_url" ;;
         update)   mode_update_config ;;
