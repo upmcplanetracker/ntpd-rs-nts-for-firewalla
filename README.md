@@ -51,6 +51,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [Troubleshooting FAQ](docs/CONFIGURATION.md#troubleshooting-faq)
 - [IPv6 and the optional fixed IPv6 address](docs/CONFIGURATION.md#ipv6)
 - [Updates and boot persistence](docs/CONFIGURATION.md#what-about-updates--boot-persistence) and [technical details](docs/CONFIGURATION.md#technical-details--caveats)
+- [JSON interface for other tools (`--status`, `--validate`, `--install-env`)](docs/CONFIGURATION.md#machine-interface---status---validate---install-env)
 - [Rollback](docs/CONFIGURATION.md#rollback-emergency-revert) and [uninstall](docs/CONFIGURATION.md#uninstall--revert-to-stock)
 - [Interrupted runs and safe writes](docs/CONFIGURATION.md#interrupted-runs--safe-writes) and [running the tests](docs/CONFIGURATION.md#running-the-tests)
 

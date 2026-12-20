@@ -14,6 +14,11 @@
 #   (default)          install/upgrade if needed, apply config, enforce rules
 #   --update-config    re-apply ntpd-rs.env without touching the package
 #   --rollback         undo everything and hand time sync back to the OS
+#
+# For tools that manage the box over SSH (JSON on stdout; see --help):
+#   --status --json                        read-only state of the setup
+#   --validate --env FILE --json           check an env file without installing it
+#   --install-env FILE --expect-sha SHA    validate, back up and install an env file
 # =============================================================================
 set -euo pipefail
 
@@ -139,6 +144,15 @@ ENV_VARS=(NTPD_RS_NTS_SERVERS NTPD_RS_NTS_POOLS NTPD_RS_OBSERVATION_PATH NTPD_RS
           NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER NTPD_RS_IPV6_ULA_PREFIX
           NTPD_RS_INTERCEPT_EXEMPT)
 
+# Machine interface (--status, --validate, --install-env; see MACHINE INTERFACE
+# below). SCRIPT_API changes only when a JSON shape changes incompatibly.
+SCRIPT_API=1
+# Largest env file --validate / --install-env will read.
+MAX_ENV_BYTES=262144
+# sha256 of the env file the last successful apply used; --status compares it
+# with the live file to report a change that is saved but not applied yet.
+APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
+
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
 
@@ -239,6 +253,9 @@ rotate_log() {
 usage() {
     cat <<EOF
 Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollback] [https-url-to-ntpd-rs-deb]
+       sudo ${SCRIPT_PATH} --status --json
+       sudo ${SCRIPT_PATH} --validate --env FILE --json
+       sudo ${SCRIPT_PATH} --install-env FILE --expect-sha SHA|none [--apply]
 
   (no options)      Install ntpd-rs if needed, apply ${ENV_FILE}, enforce NTP intercept.
                     The package comes from NTPD_RS_VERSION / NTPD_RS_DEB_URL in ${ENV_FILE};
@@ -261,6 +278,17 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
   --rollback        Emergency revert: disable this script in post_main.d, remove intercept
                     rules, stop ntpd-rs, remove hosts pins and apt pin, restore
                     systemd-timesyncd. Every step is tried; exits 1 if any failed.
+  --status --json   Print the state of the setup as one JSON document (service, env file and
+                    whether it is applied, intercept chains and packet counts, competing time
+                    services). Changes nothing and takes no lock. For tools; "api" is ${SCRIPT_API}.
+  --validate --env FILE --json
+                    Check FILE the way ${ENV_FILE} is checked at install time and print the
+                    result and the parsed settings as JSON ("ok": true/false). Reads FILE once
+                    (a regular file, at most ${MAX_ENV_BYTES} bytes); changes nothing.
+  --install-env FILE --expect-sha SHA|none [--apply]
+                    Validate FILE, then replace ${ENV_FILE} with it if the live file still has the
+                    sha256 SHA ("none": there is no live file), keeping a backup next to it.
+                    With --apply, also apply it like --update-config. Prints one JSON line.
   -h, --help        Show this help.
 
 Only ntpd-rs 1.x is supported. ntpd-rs 2.x (renamed "Statime") uses an incompatible
@@ -2183,7 +2211,18 @@ apply_and_enforce() {
         || log "WARNING: could not save ${LAST_GOOD_CONFIG}."
 
     apply_intercept_rules
+    record_applied_env
     rm -f "$LEGACY_IFACE_FILE" "$LEGACY_HEALTH_FILE" "$LEGACY_DEB_FILE"
+}
+
+# Remembers which env file this apply used (see APPLIED_ENV_FILE). Best effort.
+record_applied_env() {
+    local sha
+    ensure_work_dir
+    sha="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
+    printf '%s\n' "$sha" > "${WORK_DIR}/applied-env.sha256"
+    write_if_changed "$APPLIED_ENV_FILE" "${WORK_DIR}/applied-env.sha256" 644 \
+        || log "WARNING: could not record which env file was applied (${APPLIED_ENV_FILE})."
 }
 
 # Serializes runs. A run that waited while --rollback disabled this script
@@ -2367,7 +2406,7 @@ mode_rollback() {
                 remove_static_ula remove_hosts_block unmask_competing_services restore_timesyncd; do
         "$step" || failed+=("$step")
     done
-    rm -f -- "$PENDING_RESTART_FILE" "$RESTART_COUNTER_FILE"
+    rm -f -- "$PENDING_RESTART_FILE" "$RESTART_COUNTER_FILE" "$APPLIED_ENV_FILE"
     if [ "${#failed[@]}" -gt 0 ]; then
         die "Rollback finished with errors in: ${failed[*]}. See the messages above."
     fi
@@ -2375,15 +2414,319 @@ mode_rollback() {
     log "Rollback complete. ntpd-rs is still installed but stopped; see docs/CONFIGURATION.md to uninstall."
 }
 
+# ─────────────────── MACHINE INTERFACE ──────────────────────
+# --status --json, --validate --env FILE --json and --install-env FILE are for
+# tools that manage this box over SSH (firewalla-nts-top). JSON goes to stdout,
+# logs stay on stderr. --status and --validate change nothing and take no lock.
+# They exit 0 whenever the JSON was written: read "ok" / "errors" in it.
+
+# JSON string literal for $1. Only printable ASCII survives: the text comes from
+# env files and command output, and one byte that is not valid UTF-8 would make
+# the whole document unreadable.
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/\\t}"
+    s="$(printf '%s' "$s" | tr -cd ' -~')"
+    printf '"%s"' "$s"
+}
+
+# JSON array of strings from the arguments.
+json_strs() {
+    local item out="" sep=""
+    for item in "$@"; do
+        out+="${sep}$(json_str "$item")"
+        sep=","
+    done
+    printf '[%s]' "$out"
+}
+
+# Prints "true" or "false" for whether the given command succeeds.
+json_bool() {
+    if "$@" >/dev/null 2>&1; then printf 'true'; else printf 'false'; fi
+}
+
+# The settings load_env accepted, as a JSON object. Call after load_env.
+config_json() {
+    local e sep="" j_servers="" j_pools="" j_exempt=""
+    for e in "${NTPD_RS_NTS_SERVERS[@]}"; do
+        parse_server_entry "$e"
+        j_servers+="${sep}{\"entry\":$(json_str "$e"),\"host\":$(json_str "$SERVER_HOST"),\"ip\":$(json_str "$SERVER_IP")}"
+        sep=","
+    done
+    sep=""
+    for e in "${NTPD_RS_NTS_POOLS[@]}"; do
+        parse_pool_entry "$e"
+        j_pools+="${sep}{\"entry\":$(json_str "$e"),\"address\":$(json_str "$POOL_ADDR"),\"count\":${POOL_COUNT},\"srv\":${POOL_SRV}}"
+        sep=","
+    done
+    sep=""
+    for e in "${NTPD_RS_INTERCEPT_EXEMPT[@]}"; do
+        parse_exempt_entry "$e"
+        j_exempt+="${sep}{\"entry\":$(json_str "$e"),\"kind\":$(json_str "$EXEMPT_KIND")}"
+        sep=","
+    done
+    printf '{"servers":[%s],"pools":[%s],"exempt":[%s],' "$j_servers" "$j_pools" "$j_exempt"
+    printf '"observation_path":%s,"version":%s,"deb_url":%s,"deb_sha256":%s,"verify_resolver":%s,"ipv6_prefix":%s}' \
+        "$(json_str "$NTPD_RS_OBSERVATION_PATH")" "$(json_str "$NTPD_RS_VERSION")" \
+        "$(json_str "$NTPD_RS_DEB_URL")" "$(json_str "$NTPD_RS_DEB_SHA256")" \
+        "$(json_str "$NTPD_RS_VERIFY_RESOLVER")" "$(json_str "$NTPD_RS_IPV6_ULA_PREFIX")"
+}
+
+# Sets ENV_CHECK_LOG (the file env_check's log lines go to). Call it in this
+# shell, not inside $(...), before env_check or note_check_error.
+init_check_log() {
+    ensure_work_dir
+    ENV_CHECK_LOG="${WORK_DIR}/env-check.log"
+    : > "$ENV_CHECK_LOG"
+}
+
+# Runs the real load_env on env file $1 in a child shell: it exits on the first
+# problem and must not change this shell's variables. On success prints the
+# settings (config_json); the log lines go to $ENV_CHECK_LOG, one problem per
+# "ERROR:" line, notes as "WARNING:".
+env_check() {
+    local file="$1"
+    : > "$ENV_CHECK_LOG"
+    (
+        trap - EXIT
+        LOG_FILE=/dev/null
+        LEGACY_ENV_FILE=/nonexistent/ntpd-rs.env
+        ENV_FILE="$file"
+        load_env
+        config_json
+    ) 2>"$ENV_CHECK_LOG"
+}
+
+# "errors":[...],"warnings":[...] from $ENV_CHECK_LOG. Detail lines logged
+# before an error (the child shell's own message) count as part of the errors.
+check_messages_json() {
+    local line errs=() warns=()
+    while IFS= read -r line; do
+        line="$(printf '%s' "$line" | sed -E 's/^\[[^]]*\] //')"
+        case "$line" in
+            "ERROR: "*)   errs+=("${line#ERROR: }") ;;
+            "WARNING: "*) warns+=("${line#WARNING: }") ;;
+            "  "*)        errs+=("${line#"${line%%[![:space:]]*}"}") ;;
+        esac
+    done < "$ENV_CHECK_LOG"
+    printf '"errors":%s,"warnings":%s' "$(json_strs "${errs[@]}")" "$(json_strs "${warns[@]}")"
+}
+
+# Copies file $1 once into the work directory as a root-owned file, so what is
+# validated (and later installed) cannot change underneath. Sets CANDIDATE, or
+# CAND_ERR and returns 1.
+stage_candidate() {
+    local src="$1" cand size
+    CANDIDATE=""
+    CAND_ERR=""
+    if [[ ! "$src" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+        CAND_ERR="the path must be absolute and use only letters, digits and . _ / -"
+        return 1
+    fi
+    if [ ! -f "$src" ] || [ -L "$src" ]; then
+        CAND_ERR="${src} is not a regular file"
+        return 1
+    fi
+    ensure_work_dir
+    cand="$(mktemp "${WORK_DIR}/candidate.XXXXXX")" || { CAND_ERR="cannot create a temporary file"; return 1; }
+    if ! head -c "$((MAX_ENV_BYTES + 1))" < "$src" > "$cand" 2>/dev/null; then
+        CAND_ERR="cannot read ${src}"
+        return 1
+    fi
+    size="$(stat -c '%s' -- "$cand")"
+    if [ "$size" -gt "$MAX_ENV_BYTES" ]; then
+        CAND_ERR="${src} is larger than ${MAX_ENV_BYTES} bytes"
+        return 1
+    fi
+    chmod 644 "$cand"
+    CANDIDATE="$cand"
+}
+
+# Records a failure that happened before env_check ran, so it shows up in the
+# same "errors" list.
+note_check_error() {
+    printf '[-] ERROR: %s\n' "$1" > "$ENV_CHECK_LOG"
+}
+
+mode_validate() {
+    local file="$1" cfg="" ok=false
+    init_check_log
+    if stage_candidate "$file"; then
+        if cfg="$(env_check "$CANDIDATE")"; then
+            ok=true
+        else
+            cfg=""
+        fi
+    else
+        note_check_error "$CAND_ERR"
+    fi
+    if [ "$ok" = false ] && ! grep -q 'ERROR: ' "$ENV_CHECK_LOG"; then
+        note_check_error "the env file could not be loaded"
+    fi
+    printf '{"api":%s,"ok":%s,%s,"config":%s}\n' \
+        "$SCRIPT_API" "$ok" "$(check_messages_json)" "${cfg:-null}"
+}
+
+# State of one intercept chain as JSON; $1 is iptables or ip6tables.
+chain_state_json() {
+    local tool="$1" chain=false jump=false rules=0 packets=0
+    if [ -x "$tool" ] && ipt "$tool" -t nat -S "$NAT_CHAIN" >/dev/null 2>&1; then
+        chain=true
+        rules="$(ipt "$tool" -t nat -S "$NAT_CHAIN" 2>/dev/null | grep -c -- "^-A ${NAT_CHAIN} " || true)"
+        # Packets that were redirected (not the RETURN rules of exempt clients).
+        packets="$(ipt "$tool" -t nat -L "$NAT_CHAIN" -v -n -x 2>/dev/null \
+            | awk '$3 == "REDIRECT" || $3 == "DNAT" {n += $1} END {print n + 0}')"
+        if ipt "$tool" -t nat -C PREROUTING -j "$NAT_CHAIN" >/dev/null 2>&1; then
+            jump=true
+        fi
+    fi
+    printf '{"chain":%s,"jump":%s,"rules":%s,"packets":%s}' "$chain" "$jump" "$rules" "$packets"
+}
+
+mode_status() {
+    local svc env_path exists=false env_sha="" env_mtime=null cfg="" valid=false
+    local applied="" pending=null active=false enabled=false age=0 installed=false s
+    local -a competing=()
+    init_check_log
+    svc="$(find_ntpd_service_name)"
+    NTPD_SERVICE="$svc"
+    if package_installed; then installed=true; fi
+    if $SYSTEMCTL is-active --quiet "$svc" 2>/dev/null; then
+        active=true
+        age="$(service_age_seconds)"
+    fi
+    if $SYSTEMCTL is-enabled --quiet "$svc" 2>/dev/null; then enabled=true; fi
+
+    env_path="$ENV_FILE"
+    if [ ! -f "$env_path" ] && [ -f "$LEGACY_ENV_FILE" ]; then env_path="$LEGACY_ENV_FILE"; fi
+    if [ -f "$env_path" ]; then
+        exists=true
+        env_sha="$(sha256sum -- "$env_path" | cut -d' ' -f1)"
+        env_mtime="$(stat -c '%Y' -- "$env_path")"
+        if cfg="$(env_check "$env_path")"; then
+            valid=true
+        else
+            cfg=""
+            if ! grep -q 'ERROR: ' "$ENV_CHECK_LOG"; then note_check_error "the env file could not be loaded"; fi
+        fi
+    else
+        note_check_error "${env_path} not found"
+    fi
+
+    if [ -f "$APPLIED_ENV_FILE" ]; then
+        applied="$(head -c 64 -- "$APPLIED_ENV_FILE" | tr -d '[:space:]')"
+        [[ "$applied" =~ ^[0-9a-f]{64}$ ]] || applied=""
+    fi
+    if [ -n "$applied" ] && [ -n "$env_sha" ]; then
+        if [ "$applied" = "$env_sha" ]; then pending=false; else pending=true; fi
+    fi
+    for s in "${COMPETING_SERVICES[@]}"; do
+        if $SYSTEMCTL is-active --quiet "$s" 2>/dev/null; then competing+=("$s"); fi
+    done
+
+    printf '{"api":%s,"now":%s,"script":%s,' "$SCRIPT_API" "$(date +%s)" "$(json_str "$SCRIPT_PATH")"
+    printf '"package":{"installed":%s,"version":%s},' "$installed" "$(json_str "$(installed_version)")"
+    printf '"daemon":{"kind":"ntpd-rs","unit":%s,"active":%s,"enabled":%s,"age_s":%s,"config":%s},' \
+        "$(json_str "$svc")" "$active" "$enabled" "$age" "$(json_str "$NTPD_CONFIG")"
+    printf '"env":{"path":%s,"exists":%s,"sha256":%s,"mtime":%s,"valid":%s,%s,"config":%s},' \
+        "$(json_str "$env_path")" "$exists" "$([ -n "$env_sha" ] && json_str "$env_sha" || printf null)" \
+        "$env_mtime" "$valid" "$(check_messages_json)" "${cfg:-null}"
+    printf '"applied":{"env_sha256":%s,"pending":%s},' \
+        "$([ -n "$applied" ] && json_str "$applied" || printf null)" "$pending"
+    printf '"intercept":{"v4":%s,"v6":%s},' "$(chain_state_json "$IPTABLES")" "$(chain_state_json "$IP6TABLES")"
+    printf '"hosts_block":%s,"competing_active":%s}\n' \
+        "$(json_bool grep -qxF -- "$HOSTS_BEGIN" "$HOSTS_FILE")" "$(json_strs "${competing[@]}")"
+}
+
+# Validates $1, replaces the live env file with it if the live file still has
+# the sha256 $2 ("none": there is none), keeping a backup; applies it when $3 is 1.
+# The JSON line is printed before the apply, which can take a while and can fail
+# (the new file then stays installed and --status reports it as not applied).
+mode_install_env() {
+    local src="$1" expect="$2" apply="$3" cand current backup="" changed=true mode line
+    init_check_log
+    stage_candidate "$src" || die "Cannot use ${src}: ${CAND_ERR}."
+    cand="$CANDIDATE"
+    if ! env_check "$cand" >/dev/null; then
+        while IFS= read -r line; do
+            line="$(printf '%s' "$line" | sed -E 's/^\[[^]]*\] //')"
+            [ -z "$line" ] || log "  ${line}"
+        done < "$ENV_CHECK_LOG"
+        die "${src} is not a valid env file; ${ENV_FILE} was not changed."
+    fi
+    if [ -e "$ENV_FILE" ]; then
+        [ -f "$ENV_FILE" ] || die "${ENV_FILE} is not a regular file."
+        ENV_FILE="$(readlink -f -- "$ENV_FILE")"
+        current="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
+    else
+        if [ -f "$LEGACY_ENV_FILE" ]; then
+            die "The env file is still at ${LEGACY_ENV_FILE}, which Firewalla deletes at reboot. Move it to ${ENV_FILE} first."
+        fi
+        current="none"
+    fi
+    [ "$current" = "$expect" ] \
+        || die "${ENV_FILE} changed since it was read (now ${current}); nothing was changed. Reload it and try again."
+
+    if [ "$current" != "none" ] && cmp -s -- "$cand" "$ENV_FILE"; then
+        changed=false
+        log "${ENV_FILE} already has this content; nothing to install."
+    else
+        mode=644
+        if [ -f "$ENV_FILE" ]; then
+            mode="$(stat -c '%a' -- "$ENV_FILE")"
+            backup="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
+            [ ! -e "$backup" ] || backup="${backup}-$$"
+            cp -p -- "$ENV_FILE" "$backup" || die "Cannot back up ${ENV_FILE}; it was not changed."
+        fi
+        mkdir -p -- "$(dirname -- "$ENV_FILE")"
+        write_if_changed "$ENV_FILE" "$cand" "$mode" || die "Could not write ${ENV_FILE}; it was left unchanged."
+        log "Installed ${ENV_FILE}${backup:+ (backup: ${backup})}."
+    fi
+    printf '{"api":%s,"installed":true,"changed":%s,"backup":%s}\n' \
+        "$SCRIPT_API" "$changed" "$([ -n "$backup" ] && json_str "$backup" || printf null)"
+    if [ "$apply" -eq 1 ]; then
+        mode_update_config
+    fi
+}
+
 main() {
-    local mode="enforce" cli_url="" fix=0 arg
-    for arg in "$@"; do
+    local mode="enforce" cli_url="" fix=0 arg json=0 apply=0 env_arg="" install_arg="" expect=""
+    set_mode() {
+        [ "$mode" = "enforce" ] || die "Only one of --update-config, --verify-sources, --rollback, --status, --validate and --install-env may be given."
+        mode="$1"
+    }
+    while [ "$#" -gt 0 ]; do
+        arg="$1"
+        shift
         case "$arg" in
             -h|--help)        usage; exit 0 ;;
-            --update-config)  mode="update" ;;
-            --verify-sources) mode="verify" ;;
+            --update-config)  set_mode update ;;
+            --verify-sources) set_mode verify ;;
             --fix)            fix=1 ;;
-            --rollback)       mode="rollback" ;;
+            --rollback)       set_mode rollback ;;
+            --status)         set_mode status ;;
+            --validate)       set_mode validate ;;
+            --install-env)
+                set_mode install-env
+                [ "$#" -gt 0 ] || die "--install-env needs a file."
+                install_arg="$1"
+                shift
+                ;;
+            --env)
+                [ "$#" -gt 0 ] || die "--env needs a file."
+                env_arg="$1"
+                shift
+                ;;
+            --expect-sha)
+                [ "$#" -gt 0 ] || die "--expect-sha needs a value."
+                expect="$1"
+                shift
+                ;;
+            --apply)          apply=1 ;;
+            --json)           json=1 ;;
             -*)              usage >&2; die "Unknown option: $arg" ;;
             *)
                 [ -z "$cli_url" ] || die "Only one package URL may be given."
@@ -2397,6 +2740,24 @@ main() {
     if [ "$fix" -eq 1 ] && [ "$mode" != "verify" ]; then
         die "--fix is only valid together with --verify-sources."
     fi
+    if [ "$json" -eq 1 ] && [ "$mode" != "status" ] && [ "$mode" != "validate" ]; then
+        die "--json is only valid with --status or --validate."
+    fi
+    if { [ "$mode" = "status" ] || [ "$mode" = "validate" ]; } && [ "$json" -eq 0 ]; then
+        die "--${mode} needs --json."
+    fi
+    if [ -n "$env_arg" ] && [ "$mode" != "validate" ]; then
+        die "--env is only valid with --validate."
+    fi
+    if [ "$mode" = "validate" ] && [ -z "$env_arg" ]; then
+        die "--validate needs --env FILE."
+    fi
+    if { [ -n "$expect" ] || [ "$apply" -eq 1 ]; } && [ "$mode" != "install-env" ]; then
+        die "--expect-sha and --apply are only valid with --install-env."
+    fi
+    if [ "$mode" = "install-env" ] && [[ ! "$expect" =~ ^([0-9a-f]{64}|none)$ ]]; then
+        die "--install-env needs --expect-sha with the current file's sha256 (64 lower-case hex digits) or none."
+    fi
 
     trap cleanup EXIT
     trap 'exit 129' HUP
@@ -2404,16 +2765,23 @@ main() {
     trap 'exit 143' TERM
     mkdir -p "$LOG_DIR" "$STATE_DIR"
 
+    # The read-only modes change nothing, so they take no lock and leave no log lines.
+    case "$mode" in
+        status)   mode_status; return 0 ;;
+        validate) mode_validate "$env_arg"; return 0 ;;
+    esac
+
     # Rotate under the lock: two runs rotating at once would replace .1 with
     # an almost empty log and lose the older history.
     [ "$mode" = "verify" ] || acquire_lock "$mode"
     rotate_log
     log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
     case "$mode" in
-        enforce)  mode_enforce "$cli_url" ;;
-        update)   mode_update_config ;;
-        verify)   mode_verify_sources "$fix" ;;
-        rollback) mode_rollback ;;
+        enforce)     mode_enforce "$cli_url" ;;
+        update)      mode_update_config ;;
+        verify)      mode_verify_sources "$fix" ;;
+        rollback)    mode_rollback ;;
+        install-env) mode_install_env "$install_arg" "$expect" "$apply" ;;
     esac
 }
 
