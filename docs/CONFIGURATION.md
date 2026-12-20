@@ -539,6 +539,24 @@ This regenerates the `/etc/hosts` block, `ntp.toml` and the intercept rules from
 
 * * *
 
+## Machine Interface (`--status`, `--validate`, `--install-env`)
+
+For tools that manage the box over SSH, such as [firewalla-nts-top](https://github.com/upmcplanetracker/firewalla-nts-top). Output is JSON on stdout; log lines stay on stderr. You don't need any of this for normal use.
+
+| Command | What it does |
+|---------|--------------|
+| `sudo SCRIPT --status --json` | Prints the state of the setup: package and service, the env file (path, sha256, whether it loads, errors and the parsed settings), whether the live env file is the one last applied, the intercept chains with their packet counts, the hosts block and any competing time service that is running. Changes nothing, takes no lock, writes no log line. |
+| `sudo SCRIPT --validate --env FILE --json` | Runs the normal env-file checks on a copy of `FILE` and prints `{"ok": ..., "errors": [...], "warnings": [...], "config": {...}}`. `FILE` must be an absolute path to a regular file (not a symlink) of at most 256 KiB. Changes nothing. |
+| `sudo SCRIPT --install-env FILE --expect-sha SHA [--apply]` | Validates `FILE`, then replaces `ntpd-rs.env` with it only if the live file still has the sha256 `SHA` (`none` if there is no live file). A backup `ntpd-rs.env.bak-YYYYMMDD-HHMMSS` is kept next to it, as with `--verify-sources --fix`. With `--apply` it then applies the file like `--update-config`. Prints `{"installed": true, "changed": ..., "backup": ...}` before the apply starts. |
+
+`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly.
+
+A successful apply records the sha256 of the env file it used in `/var/lib/ntpd-rs/applied-env.sha256`. `--status` compares it with the live file (`applied.pending`), so a change that was saved but not applied yet is visible. `--rollback` removes the marker.
+
+If the apply after `--install-env` fails, the new env file stays installed and ntpd-rs keeps running on the previous `ntp.toml` (see [the FAQ](#q-the-log-says-ntpd-rs-failed-to-start-on-the-new-configuration)). Go back with `--install-env BACKUP --expect-sha <current sha> --apply`, or fix the file and run `--update-config`.
+
+* * *
+
 ## Rollback (Emergency Revert)
 
 If time sync breaks and you need the stock behaviour back immediately:

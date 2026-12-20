@@ -40,6 +40,8 @@ check_eq() {  # check_eq "name" expected actual
     if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected: $2"$'\n'"actual:   $3"; fi
 }
 
+jqq() { jq -e "$@" >/dev/null; }   # quiet jq -e for check
+
 # Each test runs in its own subshell with fresh paths, so die/exit can't end the run.
 setup() {
     T="$(mktemp -d /tmp/ntpd-rs-tests.XXXXXX)"
@@ -66,6 +68,8 @@ setup() {
     STATIC_ULA_FILE="${STATE_DIR}/static-ula"
     ULA_PREFIX_FILE="${CONFIG_HOME}/ntpd-rs-ipv6-ula-prefix"
     SYS_IPV6_DIR="${T}/sys-ipv6"
+    APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
+    LEGACY_ENV_FILE="${T}/legacy/ntpd-rs.env"
     LOCK_FILE="${STATE_DIR}/installer.lock"
     LOG_DIR="${T}/log"
     LOG_FILE="${LOG_DIR}/test.log"
@@ -866,6 +870,181 @@ t_rollback() (
     check "later steps still ran" [ ! -e "$APT_PIN_FILE" ]
 )
 
+# --status / --validate / --install-env (the interface firewalla-nts-top uses).
+t_machine_interface() (
+    setup
+    command -v jq >/dev/null || { skip "machine interface tests (jq missing)"; return 0; }
+    local out cand="${T}/cand.env" sha
+
+    check_eq "json_str escapes quotes and backslashes" '"a\"b\\c"' "$(json_str 'a"b\c')"
+    check_eq "json_str keeps newlines as text" '"a\nb"' "$(json_str $'a\nb')"
+    check_eq "json_str drops control and non-ASCII bytes" '"ab"' "$(json_str $'a\x01\xc3\xa9b')"
+    check_eq "json_strs of nothing" '[]' "$(json_strs)"
+    check_eq "json_strs" '["a","b"]' "$(json_strs a b)"
+
+    # --validate
+    write_env '  "time.cloudflare.com:162.159.200.1"
+  "geo.example.org"' '  "srv.sectime.org.:4"'
+    cp "$ENV_FILE" "$cand"
+    out="$(mode_validate "$cand" 2>/dev/null)"
+    check "validate: output is JSON" jqq . <<<"$out"
+    check_eq "validate: ok" true "$(jq -r .ok <<<"$out")"
+    check_eq "validate: api" 1 "$(jq -r .api <<<"$out")"
+    check_eq "validate: server entry" "time.cloudflare.com:162.159.200.1" "$(jq -r '.config.servers[0].entry' <<<"$out")"
+    check_eq "validate: server ip" "162.159.200.1" "$(jq -r '.config.servers[0].ip' <<<"$out")"
+    check_eq "validate: unpinned server has empty ip" "" "$(jq -r '.config.servers[1].ip' <<<"$out")"
+    check_eq "validate: pool parsed" "srv.sectime.org." "$(jq -r '.config.pools[0].address' <<<"$out")"
+    check_eq "validate: pool count" 4 "$(jq -r '.config.pools[0].count' <<<"$out")"
+    check_eq "validate: pool srv" true "$(jq -r '.config.pools[0].srv' <<<"$out")"
+    check_eq "validate: version" 1.9.0 "$(jq -r '.config.version' <<<"$out")"
+    check_eq "validate: no errors" 0 "$(jq '.errors | length' <<<"$out")"
+    check "validate: wrote no log file" [ ! -e "$LOG_FILE" ]
+
+    write_env '  "bad host:1.2.3.4"'
+    cp "$ENV_FILE" "$cand"
+    out="$(mode_validate "$cand" 2>/dev/null)"
+    check_eq "validate bad: not ok" false "$(jq -r .ok <<<"$out")"
+    check "validate bad: error names the entry" jqq '.errors[0] | test("Malformed NTPD_RS_NTS_SERVERS entry")' <<<"$out"
+    check_eq "validate bad: config is null" null "$(jq -c .config <<<"$out")"
+
+    printf 'NTPD_RS_NTS_SERVERS=("a.example.org")\nexit 0\n' > "$cand"
+    out="$(mode_validate "$cand" 2>/dev/null)"
+    check_eq "validate: a file that exits early is refused" false "$(jq -r .ok <<<"$out")"
+
+    printf 'NTPD_RS_NTS_SERVERS=("a.example.org")\n' > "$cand"
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("0.0.0.0/0")\nNTPD_RS_NTS_SERVERS=("a.example.org")\n' > "$cand"
+    out="$(mode_validate "$cand" 2>/dev/null)"
+    check_eq "validate: warnings are reported" 1 "$(jq '.warnings | length' <<<"$out")"
+    check_eq "validate: warning file still ok" true "$(jq -r .ok <<<"$out")"
+
+    printf 'NTPD_RS_NTS_SERVERS=("a.example.org")\r\n' > "$cand"
+    check_eq "validate: CRLF refused" false "$(jq -r .ok <<<"$(mode_validate "$cand" 2>/dev/null)")"
+
+    ln -sf "$cand" "${T}/link.env"
+    check_eq "validate: symlink refused" false "$(jq -r .ok <<<"$(mode_validate "${T}/link.env" 2>/dev/null)")"
+    check_eq "validate: relative path refused" false "$(jq -r .ok <<<"$(mode_validate "cand.env" 2>/dev/null)")"
+    check_eq "validate: missing file refused" false "$(jq -r .ok <<<"$(mode_validate "${T}/none.env" 2>/dev/null)")"
+    check_eq "validate: odd characters in the path refused" false "$(jq -r .ok <<<"$(mode_validate "${T}/a b" 2>/dev/null)")"
+    head -c $((MAX_ENV_BYTES + 10)) /dev/zero | tr '\0' '#' > "$cand"
+    out="$(mode_validate "$cand" 2>/dev/null)"
+    check_eq "validate: oversize refused" false "$(jq -r .ok <<<"$out")"
+    check "validate: oversize says why" jqq '.errors[0] | test("larger than")' <<<"$out"
+
+    # --status
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    sha="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    SYSTEMCTL=true
+    IPTABLES=/nonexistent
+    IP6TABLES=/nonexistent
+    out="$(mode_status 2>/dev/null)"
+    check "status: output is JSON" jqq . <<<"$out"
+    check_eq "status: api" 1 "$(jq -r .api <<<"$out")"
+    check_eq "status: env sha" "$sha" "$(jq -r .env.sha256 <<<"$out")"
+    check_eq "status: env valid" true "$(jq -r .env.valid <<<"$out")"
+    check_eq "status: env path" "$ENV_FILE" "$(jq -r .env.path <<<"$out")"
+    check_eq "status: daemon kind" ntpd-rs "$(jq -r .daemon.kind <<<"$out")"
+    check_eq "status: daemon active" true "$(jq -r .daemon.active <<<"$out")"
+    check_eq "status: no applied marker" null "$(jq -c .applied.env_sha256 <<<"$out")"
+    check_eq "status: pending unknown without marker" null "$(jq -c .applied.pending <<<"$out")"
+    check_eq "status: chain missing" false "$(jq -r .intercept.v4.chain <<<"$out")"
+    check_eq "status: hosts block absent" false "$(jq -r .hosts_block <<<"$out")"
+    check_eq "status: competing services listed" '["ntp","ntpdate","systemd-timesyncd","ntp-systemd-netif","chrony","chronyd","ntpsec"]' "$(jq -c .competing_active <<<"$out")"
+    check "status: wrote no log file" [ ! -e "$LOG_FILE" ]
+    printf '%s\n' "$sha" > "$APPLIED_ENV_FILE"
+    check_eq "status: applied marker matches" false "$(jq -r .applied.pending <<<"$(mode_status 2>/dev/null)")"
+    printf '%s\n' "$(printf x | sha256sum | cut -d' ' -f1)" > "$APPLIED_ENV_FILE"
+    check_eq "status: changed env is pending" true "$(jq -r .applied.pending <<<"$(mode_status 2>/dev/null)")"
+    printf 'NTPD_RS_NTS_SERVERS=(\n' > "$ENV_FILE"
+    out="$(mode_status 2>/dev/null)"
+    check_eq "status: broken env reported, not fatal" false "$(jq -r .env.valid <<<"$out")"
+    check "status: broken env has an error" jqq '.env.errors | length > 0' <<<"$out"
+    rm -f "$ENV_FILE"
+    out="$(mode_status 2>/dev/null)"
+    check_eq "status: missing env" false "$(jq -r .env.exists <<<"$out")"
+    check "status: missing env has an error" jqq '.env.errors[0] | test("not found")' <<<"$out"
+
+    # record_applied_env
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    rm -f "$APPLIED_ENV_FILE"
+    record_applied_env 2>/dev/null
+    check_eq "record_applied_env writes the env hash" "$(sha256sum "$ENV_FILE" | cut -d' ' -f1)" "$(cat "$APPLIED_ENV_FILE")"
+    check "rollback removes the marker" grep -q 'rm -f -- "\$PENDING_RESTART_FILE" "\$RESTART_COUNTER_FILE" "\$APPLIED_ENV_FILE"' "$SCRIPT"
+)
+
+t_install_env() (
+    setup
+    command -v jq >/dev/null || { skip "install-env tests (jq missing)"; return 0; }
+    local out cand="${T}/new.env" sha before
+    mode_update_config() { echo applied >> "${T}/applied.calls"; }
+
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    chmod 600 "$ENV_FILE"
+    sha="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    before="$(cat "$ENV_FILE")"
+    write_env '  "time.cloudflare.com:162.159.200.1"
+  "ohio.time.system76.com:3.134.129.152"'
+    cp "$ENV_FILE" "$cand"
+    printf '%s\n' "$before" > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+
+    check_fails "wrong sha refused" mode_install_env "$cand" "$(printf y | sha256sum | cut -d' ' -f1)" 0
+    check_eq "wrong sha: live file untouched" "$before" "$(cat "$ENV_FILE")"
+    check_fails "none refused while a live file exists" mode_install_env "$cand" none 0
+    check_fails "relative path refused" mode_install_env new.env "$sha" 0
+    ln -sf "$cand" "${T}/link.env"
+    check_fails "symlink refused" mode_install_env "${T}/link.env" "$sha" 0
+    printf 'NTPD_RS_NTS_SERVERS=("bad host")\n' > "${T}/bad.env"
+    check_fails "invalid file refused" mode_install_env "${T}/bad.env" "$sha" 0
+    check_eq "invalid: live file untouched" "$before" "$(cat "$ENV_FILE")"
+    check_fails "no backup written by refusals" compgen -G "${CONFIG_HOME}/*.bak-*"
+
+    out="$(mode_install_env "$cand" "$sha" 0 2>/dev/null)"
+    check "install: JSON line" jqq . <<<"$out"
+    check_eq "install: installed" true "$(jq -r .installed <<<"$out")"
+    check_eq "install: changed" true "$(jq -r .changed <<<"$out")"
+    check "install: backup file exists" [ -f "$(jq -r .backup <<<"$out")" ]
+    check_eq "install: backup holds the old content" "$before" "$(cat "$(jq -r .backup <<<"$out")")"
+    check "install: live file has the new content" cmp -s "$cand" "$ENV_FILE"
+    check_eq "install: mode kept" 600 "$(stat -c %a "$ENV_FILE")"
+    check "install: no apply without --apply" [ ! -e "${T}/applied.calls" ]
+    check_eq "install: no temp files left" "" "$(find "$CONFIG_HOME" -maxdepth 1 -type f ! -name 'ntpd-rs.env*')"
+
+    sha="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    out="$(mode_install_env "$cand" "$sha" 0 2>/dev/null)"
+    check_eq "same content: not changed" false "$(jq -r .changed <<<"$out")"
+    check_eq "same content: no backup" null "$(jq -c .backup <<<"$out")"
+
+    out="$(mode_install_env "$cand" "$sha" 1 2>/dev/null)"
+    check "--apply runs the update" [ -e "${T}/applied.calls" ]
+
+    rm -f "$ENV_FILE"
+    out="$(mode_install_env "$cand" none 0 2>/dev/null)"
+    check_eq "fresh install: changed" true "$(jq -r .changed <<<"$out")"
+    check_eq "fresh install: no backup" null "$(jq -c .backup <<<"$out")"
+    check_eq "fresh install: mode 644" 644 "$(stat -c %a "$ENV_FILE")"
+    rm -f "$ENV_FILE"
+    mkdir -p "$(dirname "$LEGACY_ENV_FILE")"
+    cp "$cand" "$LEGACY_ENV_FILE"
+    check_fails "legacy env file blocks a fresh install" mode_install_env "$cand" none 0
+)
+
+t_machine_args() (
+    setup
+    check_fails "--status needs --json" main --status
+    check_fails "--validate needs --json" main --validate --env /x
+    check_fails "--validate needs --env" main --validate --json
+    check_fails "--env only with --validate" main --env /x --update-config
+    check_fails "--json only with status/validate" main --json --update-config
+    check_fails "--apply only with --install-env" main --apply --update-config
+    check_fails "--install-env needs --expect-sha" main --install-env /x
+    check_fails "--install-env rejects a short sha" main --install-env /x --expect-sha abc
+    check_fails "--install-env rejects upper-case sha" main --install-env /x --expect-sha "$(printf '%064d' 0 | tr 0 A)"
+    check_fails "only one mode" main --update-config --rollback
+    check_fails "--status with another mode" main --status --json --rollback
+    check_fails "--install-env needs a value" main --install-env
+    check "usage lists the new modes" grep -q -e '--install-env FILE --expect-sha' "$SCRIPT"
+)
+
 # ─────────────────── MAIN ──────────────────────
 if [ "${EUID}" -ne 0 ]; then
     echo "Run as root (sudo $0)." >&2
@@ -875,7 +1054,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_machine_args t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
