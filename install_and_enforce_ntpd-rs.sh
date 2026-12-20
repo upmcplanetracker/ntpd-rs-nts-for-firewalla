@@ -136,7 +136,8 @@ HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
 
 # The only variables taken from the env file (see load_env).
 ENV_VARS=(NTPD_RS_NTS_SERVERS NTPD_RS_NTS_POOLS NTPD_RS_OBSERVATION_PATH NTPD_RS_VERSION
-          NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER NTPD_RS_IPV6_ULA_PREFIX)
+          NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER NTPD_RS_IPV6_ULA_PREFIX
+          NTPD_RS_INTERCEPT_EXEMPT)
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -462,6 +463,32 @@ parse_pool_entry() {
     return 0
 }
 
+# Parses an NTPD_RS_INTERCEPT_EXEMPT entry: a MAC address, an IPv4 or IPv6
+# address, or an address with a /prefix length. Sets EXEMPT_KIND (mac, ipv4 or
+# ipv6) and EXEMPT_VAL (lower case). Returns 1 if malformed. These values end
+# up in iptables rules, so they are kept strictly shaped.
+parse_exempt_entry() {
+    local entry="${1,,}" addr len=""
+    EXEMPT_KIND=""
+    EXEMPT_VAL="$entry"
+    if [[ "$entry" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; then
+        EXEMPT_KIND="mac"
+        return 0
+    fi
+    addr="${entry%%/*}"
+    [[ "$entry" != */* ]] || len="${entry#*/}"
+    if is_ipv4 "$addr"; then
+        EXEMPT_KIND="ipv4"
+        [ -z "$len" ] || { [[ "$len" =~ ^[0-9]{1,2}$ ]] && [ "$len" -le 32 ]; } || return 1
+    elif is_ipv6 "$addr"; then
+        EXEMPT_KIND="ipv6"
+        [ -z "$len" ] || { [[ "$len" =~ ^[0-9]{1,3}$ ]] && [ "$len" -le 128 ]; } || return 1
+    else
+        return 1
+    fi
+    [[ "$entry" != */ ]] || return 1
+}
+
 # Human summary of what the env file configures, e.g. "6 NTS servers and 1 NTS pool".
 sources_summary() {
     local s="${#NTPD_RS_NTS_SERVERS[@]}" p="${#NTPD_RS_NTS_POOLS[@]}" out=""
@@ -562,6 +589,13 @@ load_env() {
         [ -z "${seen_pools[${POOL_ADDR%.}]:-}" ] \
             || die "NTPD_RS_NTS_POOLS lists ${POOL_ADDR%.} more than once; keep one entry."
         seen_pools[${POOL_ADDR%.}]=1
+    done
+
+    # Clients left out of the intercept (optional; unset means none).
+    ensure_array_var NTPD_RS_INTERCEPT_EXEMPT
+    for entry in "${NTPD_RS_INTERCEPT_EXEMPT[@]}"; do
+        parse_exempt_entry "$entry" \
+            || die "Malformed NTPD_RS_INTERCEPT_EXEMPT entry '$entry' (expected a MAC address aa:bb:cc:dd:ee:ff, an IPv4 or IPv6 address, or an address with /prefix length)."
     done
 
     : "${NTPD_RS_OBSERVATION_PATH:=/run/ntpd-rs/observe}"
@@ -1336,13 +1370,59 @@ save_nat_payload() {
     fi
 }
 
+# Prints the RETURN rules that leave the NTPD_RS_INTERCEPT_EXEMPT clients out
+# of the intercept, one rule spec per line, for address family $1 (ipv4 or
+# ipv6) and iptables tool $2. They go first in the chain: a RETURN there
+# sends the packet on, unchanged, to wherever the client addressed it. MAC
+# entries need the xt_mac match; if the kernel lacks it they are skipped with
+# a warning (those clients then stay intercepted, as before).
+exempt_rule_specs() {
+    local family="$1" tool="$2" entry mac_ok=-1
+    for entry in "${NTPD_RS_INTERCEPT_EXEMPT[@]}"; do
+        parse_exempt_entry "$entry"
+        case "$EXEMPT_KIND" in
+            mac)
+                if [ "$mac_ok" -eq -1 ]; then
+                    mac_ok=0
+                    ! mac_match_supported "$tool" || mac_ok=1
+                    [ "$mac_ok" -eq 1 ] || log "WARNING: $(basename "$tool") has no MAC match; MAC entries in NTPD_RS_INTERCEPT_EXEMPT are ignored for ${family} (use IP addresses instead)." >&2
+                fi
+                [ "$mac_ok" -eq 1 ] || continue
+                printf -- '-p udp --dport 123 -m mac --mac-source %s -j RETURN\n' "$EXEMPT_VAL"
+                ;;
+            "$family")
+                printf -- '-s %s -p udp --dport 123 -j RETURN\n' "$EXEMPT_VAL"
+                ;;
+        esac
+    done
+}
+
+# True if iptables tool $1 can match on a source MAC address in the nat table.
+mac_match_supported() {
+    local tool="$1" chain="NTPD_RS_PROBE" rc=1
+    ipt "$tool" -t nat -N "$chain" >/dev/null 2>&1 || ipt "$tool" -t nat -F "$chain" >/dev/null 2>&1 || true
+    if ipt "$tool" -t nat -A "$chain" -p udp --dport 123 -m mac --mac-source 00:00:00:00:00:00 -j RETURN >/dev/null 2>&1; then
+        rc=0
+    fi
+    ipt "$tool" -t nat -F "$chain" >/dev/null 2>&1 || true
+    ipt "$tool" -t nat -X "$chain" >/dev/null 2>&1 || true
+    return "$rc"
+}
+
 apply_intercept_rules() {
-    local iface
-    local -a specs=()
+    local iface line
+    local -a specs=() exempt=()
     for iface in "${LAN_IFACES[@]}"; do
         log "IPv4 intercept on ${iface} -> local ntpd-rs"
         specs+=("-i ${iface} -p udp --dport 123 -j REDIRECT --to-ports 123")
     done
+    while read -r line; do
+        [ -z "$line" ] || exempt+=("$line")
+    done < <(exempt_rule_specs ipv4 "$IPTABLES")
+    if [ "${#exempt[@]}" -gt 0 ]; then
+        log "${#exempt[@]} IPv4 NTP intercept exemption(s) (NTPD_RS_INTERCEPT_EXEMPT)"
+        specs=("${exempt[@]}" "${specs[@]}")
+    fi
     install_nat_chain "$IPTABLES" "$IPTABLES_RESTORE" "$INTERCEPT_V4_FILE" "${specs[@]}"
 
     if ! ipt "$IP6TABLES" -t nat -S PREROUTING &>/dev/null; then
@@ -1358,6 +1438,16 @@ apply_intercept_rules() {
         log "IPv6 intercept on ${iface} -> [${LAN_V6_TARGET[$iface]}]:123"
         specs+=("-i ${iface} -p udp --dport 123 -j DNAT --to-destination [${LAN_V6_TARGET[$iface]}]:123")
     done
+    exempt=()
+    if [ "${#specs[@]}" -gt 0 ]; then
+        while read -r line; do
+            [ -z "$line" ] || exempt+=("$line")
+        done < <(exempt_rule_specs ipv6 "$IP6TABLES")
+        if [ "${#exempt[@]}" -gt 0 ]; then
+            log "${#exempt[@]} IPv6 NTP intercept exemption(s) (NTPD_RS_INTERCEPT_EXEMPT)"
+            specs=("${exempt[@]}" "${specs[@]}")
+        fi
+    fi
     install_nat_chain "$IP6TABLES" "$IP6TABLES_RESTORE" "$INTERCEPT_V6_FILE" "${specs[@]}"
 }
 

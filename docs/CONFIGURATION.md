@@ -19,7 +19,8 @@ Everything beyond the quick start. [Back to the README](../README.md).
 > **NTP INTERCEPT STILL APPLIES.** Clients on your LAN behind NTP intercept must still use **plain NTP** (not NTS) because only plain NTP is redirected to the Firewalla. If you have devices with NTS-capable clients (like Chrony with NTS enabled) behind NTP intercept on your LAN, they will fail to sync unless you either:
 > 
 > *   Reconfigure them to use plain NTP, **or**
-> *   Turn off interception (see [Rollback](#rollback-emergency-revert)) so their NTS requests reach the internet/WAN directly.
+> *   [Exempt them from the intercept](#letting-nts-clients-use-nts-ntpd_rs_intercept_exempt) (by MAC or IP address), so their NTS requests reach the internet directly while everything else stays intercepted, **or**
+> *   Turn off interception entirely (see [Rollback](#rollback-emergency-revert)).
 > 
 > **Important:** Because this script applies its own firewall rules (`iptables`/`ip6tables`) every time it runs, the **"NTP Intercept" slider in the Firewalla App does not control it**. Even if you turn the slider **OFF**, the script re-applies interception at boot and whenever Firewalla restarts its services, by design.
 
@@ -120,6 +121,28 @@ This regenerates the `/etc/hosts` pin block, `/etc/ntpd-rs/ntp.toml` and the int
 Package settings (`NTPD_RS_VERSION`, `NTPD_RS_DEB_URL`, `NTPD_RS_DEB_SHA256`) are applied by a normal run instead:
 
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
+
+### Letting NTS clients use NTS (`NTPD_RS_INTERCEPT_EXEMPT`)
+
+Many current systems (for example Ubuntu 25.10 and later with chrony or ntpd-rs using NTS) talk NTS to public servers by default. Behind the intercept their NTS packets are redirected to the Firewalla, which can't validate another server's cookies, so it refuses them (`NTS NAK` in `ntp-ctl status`) and those sources stay unusable while the device is on your LAN. The device still keeps time from any plain source it has, so this is mostly cosmetic, but you can fix it per device:
+
+    NTPD_RS_INTERCEPT_EXEMPT=(
+      "aa:bb:cc:dd:ee:ff"
+      "192.168.1.50"
+    )
+
+| Entry | Use for |
+|-------|---------|
+| `aa:bb:cc:dd:ee:ff` | A MAC address. Best choice, especially for IPv6, because phones and laptops rotate their IPv6 privacy addresses. Applied to both IPv4 and IPv6. |
+| `192.168.1.50` or `192.168.1.48/28` | An IPv4 address or range. |
+| `fd12:3456:789a::5` or `2001:db8:1::/64` | An IPv6 address or range. |
+
+Then run `--update-config`. Exempted devices' NTP traffic skips the redirect and goes to whichever server they chose (their NTS key exchange on TCP 4460 is never intercepted). Everything else stays intercepted. Notes:
+
+*   Find a device's MAC with `ip neigh` on the Firewalla, or the Firewalla app. To see who is sending NTS traffic: `sudo tcpdump -ni br0 'udp dst port 123'` (packets of 200+ bytes are NTS; plain NTP is 48).
+*   MAC entries need the iptables `mac` match. If the Firewalla's kernel lacks it, the script logs a warning and ignores MAC entries (use IP addresses instead).
+*   An exempted device is no longer forced onto your Firewalla's time: it will use whatever its own configuration says, including servers you may have wanted blocked.
+*   The rules are saved with the rest of the intercept, so they follow ntpd-rs stopping and starting like the redirect itself.
 
 ### NTS Pools (experimental)
 
@@ -330,7 +353,7 @@ The `Servers:` block shows your local NTP server statistics -- i.e. how many cli
 
 *   **Received / Accepted** -- Total NTP requests received and successfully answered. They should be equal under normal conditions.
 *   **Ignored / Denied / Rate limited** -- Requests dropped due to configuration, rate limits, or access rules. Zero is healthy.
-*   **NTS NAK** -- Number of NTS key exchange failures (should stay 0).
+*   **NTS NAK** -- NTS requests this server refused. Normally 0; a count that keeps growing means a LAN device is using NTS and its packets are being intercepted (see [Letting NTS clients use NTS](#letting-nts-clients-use-nts-ntpd_rs_intercept_exempt)).
 *   **NTS Received / Accepted** -- If you had NTS clients connecting directly, these would show activity. In an intercept-only setup they remain 0.
 
 * * *
@@ -382,6 +405,10 @@ In the `ntp-ctl status` output, each source shows an **NTS cookies** line. `8/8 
 ### Q: The script says ntpd-rs failed health checks and it stopped restarting it.
 
 After three consecutive failed health checks (not running, or stuck at stratum 16 for more than 15 minutes), the script logs `CRITICAL` and stops restarting ntpd-rs, so it doesn't loop. If ntpd-rs isn't running at that point, the intercept is turned off until it is (see [Updates & Boot Persistence](#what-about-updates--boot-persistence)). Investigate with `sudo journalctl -u ntpd-rs`, fix the cause, then delete `/var/lib/ntpd-rs/restart_counter`. (An unreadable or empty counter file counts as 0.)
+
+### Q: `NTS NAK` keeps growing in the server statistics.
+
+A device on your LAN is sending NTS-protected NTP (typically chrony or ntpd-rs with NTS sources, the default on recent Ubuntu) and the intercept redirects it to this Firewalla, which refuses it. The device is not harmed: it uses its other sources. Find it with `sudo tcpdump -ni br0 'udp dst port 123'` (NTS packets are 200+ bytes, plain NTP is 48), then either switch it to plain NTP or [exempt it from the intercept](#letting-nts-clients-use-nts-ntpd_rs_intercept_exempt).
 
 ### Q: The log says ntpd-rs "failed to start on the new configuration".
 

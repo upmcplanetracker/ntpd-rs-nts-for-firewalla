@@ -43,7 +43,7 @@ To undo everything at once: `sudo ./install_and_enforce_ntpd-rs.sh --rollback`. 
 Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [What the installer does](docs/CONFIGURATION.md#installation) and [why replace the default NTP](docs/CONFIGURATION.md#why-replace-the-default-ntp)
-- [`ntpd-rs.env` settings](docs/CONFIGURATION.md#configuration-ntpd-rsenv) and [NTS pools](docs/CONFIGURATION.md#nts-pools-experimental)
+- [`ntpd-rs.env` settings](docs/CONFIGURATION.md#configuration-ntpd-rsenv), [NTS pools](docs/CONFIGURATION.md#nts-pools-experimental) and [letting NTS-using devices (chrony, Ubuntu 25.10+) skip the intercept](docs/CONFIGURATION.md#letting-nts-clients-use-nts-ntpd_rs_intercept_exempt)
 - [Checking your NTS servers (`--verify-sources`)](docs/CONFIGURATION.md#checking-your-nts-servers---verify-sources)
 - [How to verify it works](docs/CONFIGURATION.md#how-to-verify) and [reading `ntp-ctl status`](docs/CONFIGURATION.md#understanding-ntp-ctl-status-output)
 - [Troubleshooting FAQ](docs/CONFIGURATION.md#troubleshooting-faq)

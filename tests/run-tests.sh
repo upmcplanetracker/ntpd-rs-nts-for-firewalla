@@ -659,6 +659,71 @@ t_verify_dns() (
     check_eq "refused probe is not retried" 1 "$calls"
 )
 
+t_intercept_exempt() (
+    setup
+    local a
+    for a in aa:bb:cc:dd:ee:ff AA:BB:CC:DD:EE:FF 192.168.1.50 192.168.1.48/28 10.0.0.0/8 fd12:3456:789a::5 2001:db8:1::/64 ::1/128; do
+        check "exempt entry accepted: $a" parse_exempt_entry "$a"
+    done
+    for a in aa:bb:cc:dd:ee 192.168.1.50/33 192.168.1.50/ 2001:db8::/129 192.168.1.50/x 999.1.1.1 host.example.org \
+             "192.168.1.1;reboot" "" aa:bb:cc:dd:ee:gg 192.168.1.010; do
+        check_fails "exempt entry rejected: '$a'" parse_exempt_entry "$a"
+    done
+    parse_exempt_entry AA:BB:CC:DD:EE:FF
+    check_eq "MAC lower-cased" aa:bb:cc:dd:ee:ff "$EXEMPT_VAL"
+    check_eq "MAC kind" mac "$EXEMPT_KIND"
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("aa:bb:cc:dd:ee:ff" "192.168.1.50" "fd12:3456:789a::5")\n' >> "$ENV_FILE"
+    check "valid list loads" eval '(load_env) 2>/dev/null'
+    load_env 2>/dev/null
+    mac_match_supported() { return 0; }
+    check_eq "IPv4 rules: MAC and IPv4 entry, no IPv6 entry" \
+        $'-p udp --dport 123 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN\n-s 192.168.1.50 -p udp --dport 123 -j RETURN' \
+        "$(exempt_rule_specs ipv4 iptables 2>/dev/null)"
+    check_eq "IPv6 rules: MAC and IPv6 entry, no IPv4 entry" \
+        $'-p udp --dport 123 -m mac --mac-source aa:bb:cc:dd:ee:ff -j RETURN\n-s fd12:3456:789a::5 -p udp --dport 123 -j RETURN' \
+        "$(exempt_rule_specs ipv6 ip6tables 2>/dev/null)"
+    mac_match_supported() { return 1; }
+    check_eq "no mac match in the kernel: MAC entries dropped, IPs kept" \
+        "-s 192.168.1.50 -p udp --dport 123 -j RETURN" "$(exempt_rule_specs ipv4 iptables 2>/dev/null)"
+    check "...and it says so" eval 'exempt_rule_specs ipv4 iptables 2>&1 >/dev/null | grep -q "no MAC match"'
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("not-an-address")\n' >> "$ENV_FILE"
+    check_fails "bad entry stops the run" load_env
+    write_env '  "a.example.org:1.1.1.1"'
+    check "unset list means no exemptions" eval 'load_env 2>/dev/null && [ "${#NTPD_RS_INTERCEPT_EXEMPT[@]}" -eq 0 ]'
+
+    # Real firewall: the exemption comes first in the chain, and a rebuilt
+    # chain without it drops it again.
+    if ! command -v iptables >/dev/null || ! iptables -w 5 -t nat -S PREROUTING >/dev/null 2>&1; then
+        skip "exemption rules in the real nat table (iptables nat table not usable here)"
+        return 0
+    fi
+    IPTABLES="$(command -v iptables)"
+    IP6TABLES="$(command -v ip6tables)"
+    IPTABLES_RESTORE="$(command -v iptables-restore)"
+    IP6TABLES_RESTORE="$(command -v ip6tables-restore)"
+    NAT_CHAIN="NTPD_RS_TEST"
+    INTERCEPT_V4_FILE="${T}/intercept.v4"
+    INTERCEPT_V6_FILE="${T}/intercept.v6"
+    LAN_IFACES=(br0)
+    LAN_V6_TARGET=()
+    unset -f mac_match_supported
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("192.168.1.50" "192.168.1.48/28")\n' >> "$ENV_FILE"
+    load_env 2>/dev/null
+    apply_intercept_rules >/dev/null 2>&1
+    check_eq "exemption rules precede the redirect" "RETURN RETURN REDIRECT" \
+        "$(iptables -t nat -S "$NAT_CHAIN" | grep -- '-A ' | sed -E 's/.*-j ([A-Z]+).*/\1/' | tr '\n' ' ' | sed 's/ $//')"
+    check "exemption saved for the unit's ExecStartPost" grep -q -- '-s 192.168.1.50' "$INTERCEPT_V4_FILE"
+    NTPD_RS_INTERCEPT_EXEMPT=()
+    apply_intercept_rules >/dev/null 2>&1
+    check_eq "removing the entries removes the rules" "REDIRECT" \
+        "$(iptables -t nat -S "$NAT_CHAIN" | grep -- '-A ' | sed -E 's/.*-j ([A-Z]+).*/\1/' | tr '\n' ' ' | sed 's/ $//')"
+    remove_intercept_rules 2>/dev/null
+)
+
 t_iptables() (
     setup
     if ! command -v iptables >/dev/null || ! iptables -w 5 -t nat -S PREROUTING >/dev/null 2>&1; then
@@ -749,7 +814,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_modes t_fail_open t_verify_dns t_rollback t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
