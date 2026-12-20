@@ -64,6 +64,8 @@ setup() {
     INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
     PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
     STATIC_ULA_FILE="${STATE_DIR}/static-ula"
+    ULA_PREFIX_FILE="${CONFIG_HOME}/ntpd-rs-ipv6-ula-prefix"
+    SYS_IPV6_DIR="${T}/sys-ipv6"
     LOCK_FILE="${STATE_DIR}/installer.lock"
     LOG_DIR="${T}/log"
     LOG_FILE="${LOG_DIR}/test.log"
@@ -485,11 +487,17 @@ make_ip_stub() {
     cat > "${T}/ip" <<EOF
 #!/bin/bash
 db="${T}/addrs"; touch "\$db"
-[ "\$1" = "-6" ] && [ "\$2" = "addr" ] || exit 0
+[ "\$1" = "-6" ] || exit 0
+oneline=0; [ "\$2" = "-o" ] && { oneline=1; shift; }
+[ "\$2" = "addr" ] || exit 0
 case "\$3" in
     replace) grep -qx "\$6 \$4" "\$db" || echo "\$6 \$4" >> "\$db" ;;
     del)     grep -vx "\$6 \$4" "\$db" > "\$db.n"; mv "\$db.n" "\$db" ;;
-    show)    awk -v i="\$5" '\$1 == i { print "    inet6 " \$2 " scope global" }' "\$db" ;;
+    show)    if [ "\$oneline" = 1 ]; then
+                 awk -v i="\$5" '\$1 == i { print "1: " i " inet6 " \$2 " scope global" }' "\$db"
+             else
+                 awk -v i="\$5" '\$1 == i { print "    inet6 " \$2 " scope global" }' "\$db"
+             fi ;;
 esac
 EOF
     chmod +x "${T}/ip"
@@ -524,6 +532,81 @@ t_static_ula() (
     write_env '  "a.example.org:1.1.1.1"'
     printf 'NTPD_RS_IPV6_ULA_PREFIX="2001:db8:1"\n' >> "$ENV_FILE"
     check_fails "non-ULA prefix rejected" load_env
+)
+
+t_ula_auto() (
+    setup
+    make_ip_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="auto"\n' >> "$ENV_FILE"
+    load_env 2>/dev/null
+    check_eq "auto accepted" auto "$NTPD_RS_IPV6_ULA_PREFIX"
+    LAN_IFACES=(br0 br1 br2 br3)
+    {
+        echo "br0 2600:4041:1d8:fa00::1/64"      # ISP address only: needs one
+        echo "br1 fd00:aaaa:bbbb::1/64"           # has its own ULA: leave alone
+                                                # br2: no global IPv6 at all (`scope global` skips link-local)
+    } > "${T}/addrs"
+    mkdir -p "${SYS_IPV6_DIR}/br3"
+    echo "br3 2600:4041:1d8:fb00::1/64" >> "${T}/addrs"
+    echo 1 > "${SYS_IPV6_DIR}/br3/disable_ipv6"  # IPv6 disabled: leave alone
+
+    sync_static_ula 2>/dev/null
+    local prefix
+    prefix="$(cat "$ULA_PREFIX_FILE")"
+    check "prefix generated and saved" eval '[[ "$prefix" =~ $ULA_PREFIX_RE ]]'
+    check_eq "only the interface with just an ISP address gets one" "${prefix}:1::123" "${STATIC_ULA[br0]:-}"
+    check_eq "interface with a ULA untouched" "" "${STATIC_ULA[br1]:-}"
+    check_eq "interface without global IPv6 untouched" "" "${STATIC_ULA[br2]:-}"
+    check_eq "interface with IPv6 disabled untouched" "" "${STATIC_ULA[br3]:-}"
+    check_eq "one address added" 1 "$(grep -c '::123/128' "${T}/addrs")"
+
+    # Second run: the prefix is kept, and our own address on br0 doesn't
+    # count as "has a ULA" (which would remove it again).
+    STATIC_ULA=()
+    sync_static_ula 2>/dev/null
+    check_eq "prefix stable across runs" "$prefix" "$(cat "$ULA_PREFIX_FILE")"
+    check_eq "address kept on the second run" "${prefix}:1::123" "${STATIC_ULA[br0]:-}"
+    check_eq "not added twice" 1 "$(grep -c '::123/128' "${T}/addrs")"
+
+    # The interface later gets a ULA of its own: ours goes away.
+    echo "br0 fd00:cccc:dddd::1/64" >> "${T}/addrs"
+    STATIC_ULA=()
+    sync_static_ula 2>/dev/null
+    check_eq "own ULA appears: fixed address removed" 0 "$(grep -c '::123/128' "${T}/addrs")"
+    check "prefix file kept for later" [ -s "$ULA_PREFIX_FILE" ]
+
+    # "off" removes what auto added.
+    grep -v 'fd00:cccc' "${T}/addrs" > "${T}/a2"; mv "${T}/a2" "${T}/addrs"
+    STATIC_ULA=()
+    sync_static_ula 2>/dev/null
+    check_eq "back again" 1 "$(grep -c '::123/128' "${T}/addrs")"
+    NTPD_RS_IPV6_ULA_PREFIX=off
+    STATIC_ULA=()
+    sync_static_ula 2>/dev/null
+    check_eq "off: added address removed" 0 "$(grep -c '::123/128' "${T}/addrs")"
+    check_eq "off: no fixed target" "" "${STATIC_ULA[br0]:-}"
+
+    # A prefix that can't be saved is not used (it would change every run).
+    NTPD_RS_IPV6_ULA_PREFIX=auto
+    rm -f "$ULA_PREFIX_FILE"
+    ULA_PREFIX_FILE="${T}/no/such/dir/prefix"
+    write_if_changed() { WRITE_CHANGED=0; return 1; }
+    STATIC_ULA=()
+    sync_static_ula 2>/dev/null
+    check_eq "unsaved prefix: nothing added" 0 "$(grep -c '::123/128' "${T}/addrs")"
+)
+
+t_ula_modes() (
+    setup
+    write_env '  "a.example.org:1.1.1.1"'
+    check "unset behaves as off" eval 'load_env 2>/dev/null && [ "$NTPD_RS_IPV6_ULA_PREFIX" = off ]'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX=""\n' >> "$ENV_FILE"
+    check "empty behaves as off" eval 'load_env 2>/dev/null && [ "$NTPD_RS_IPV6_ULA_PREFIX" = off ]'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="AUTO"\n' >> "$ENV_FILE"
+    check "AUTO accepted case-insensitively" eval 'load_env 2>/dev/null && [ "$NTPD_RS_IPV6_ULA_PREFIX" = auto ]'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="maybe"\n' >> "$ENV_FILE"
+    check_fails "unknown value rejected" load_env
 )
 
 # A daemon that isn't running must never get the LAN's NTP traffic.
@@ -666,7 +749,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_fail_open t_verify_dns t_rollback t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_modes t_fail_open t_verify_dns t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"

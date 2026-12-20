@@ -472,7 +472,17 @@ Note that `/etc/hosts` is system-wide: if the Firewalla's DNS service reads it, 
 
 If a LAN interface has an IPv6 ULA (`fc00::/7`) or global address, ntpd-rs listens on it and `ip6tables` DNATs that interface's NTP traffic to it. A ULA is preferred because it doesn't change when your ISP's delegated prefix does. If only a global address exists and the prefix changes, IPv6 NTP from that interface goes nowhere until the script runs again (boot or a Firewalla service restart).
 
-To avoid that, set `NTPD_RS_IPV6_ULA_PREFIX` in the env file to a ULA /48 of your own (three groups starting with `fd`, e.g. `fd12:3456:789a`). The script then adds `<prefix>:1::123/128`, `<prefix>:2::123/128`, ... to the LAN interfaces (in the order it found them) and uses those as the IPv6 targets. The addresses carry no route and are not advertised: clients never see them, the DNAT just has a target that never changes. They are re-added on every run, removed when the option is emptied or an interface stops being a LAN interface, and removed by `--rollback`. Interfaces without such an address get no IPv6 rule, so IPv6 NTP from them goes out unintercepted rather than being dropped.
+To avoid that, the script can give the LAN interface a fixed address of its own, set with `NTPD_RS_IPV6_ULA_PREFIX` in the env file:
+
+| Value | Meaning |
+|-------|---------|
+| `"auto"` (default in the shipped file) | Only for LAN interfaces that have an IPv6 address but no private (`fc`/`fd`) one, and where IPv6 isn't disabled. A random ULA /48 is generated once and kept in `/home/pi/.firewalla/config/ntpd-rs-ipv6-ula-prefix`. |
+| `"off"` | Add nothing; use the interface's own IPv6 address, as before this option existed. Also what an env file without the variable does. |
+| `"fd12:3456:789a"` | Your own ULA /48 (three groups starting with `fd`), used on every LAN interface. |
+
+The script adds `<prefix>:1::123/128`, `<prefix>:2::123/128`, ... (in the order it found the interfaces) and uses those as the IPv6 targets. The addresses carry no route and are not advertised: clients never see them, the DNAT just has a target that never changes. They are re-added on every run, removed when an interface no longer needs one, and removed by `--rollback`.
+
+**If it seems to cause trouble, turn it off:** set `NTPD_RS_IPV6_ULA_PREFIX="off"` in `/home/pi/.firewalla/config/ntpd-rs.env` and run `sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --update-config`. The added addresses are removed and IPv6 NTP is redirected to the interface's own address again. To see what it added: `ip -6 addr show | grep '::123/128'`. Interfaces without such an address get no IPv6 rule, so IPv6 NTP from them goes out unintercepted rather than being dropped.
 
 ### Why 6 Servers?
 
@@ -537,6 +547,7 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
                /home/pi/.firewalla/config/ntpd-rs.env.bak-* \
                /home/pi/.firewalla/config/ntpd-rs-url.conf \
                /home/pi/.firewalla/config/ntpd-rs-installed-url \
+               /home/pi/.firewalla/config/ntpd-rs-ipv6-ula-prefix \
                /etc/ntpd-rs.env \
                /etc/ntpd-rs-url.conf \
                /etc/ntpd-rs-interface.conf \
