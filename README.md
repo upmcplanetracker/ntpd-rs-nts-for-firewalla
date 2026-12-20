@@ -14,7 +14,7 @@ Secure your network time with authenticated **NTS (Network Time Security)** via 
 > - **Never run `apt upgrade`** on a Firewalla. This script doesn't, and generic Ubuntu upgrades can brick the box.
 > - Tested on a **Firewalla Gold Plus** (Ubuntu 22.04). Other modern models should work; older OS versions aren't guaranteed.
 > - **ntpd-rs 1.x only.** 2.x (renamed Statime) uses a different config format and is refused.
-> - **Interception stays on** even if the Firewalla app's "NTP Intercept" slider is off, and LAN clients behind it must use plain NTP, not NTS.
+> - **Interception stays on** even if the Firewalla app's "NTP Intercept" slider is off, and LAN clients behind it must use plain NTP, not NTS. It is switched off automatically whenever ntpd-rs isn't running, so clients are never sent to a dead server.
 >
 > Read the [full disclaimer](docs/CONFIGURATION.md#full-disclaimer) before installing.
 
@@ -47,6 +47,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [Checking your NTS servers (`--verify-sources`)](docs/CONFIGURATION.md#checking-your-nts-servers---verify-sources)
 - [How to verify it works](docs/CONFIGURATION.md#how-to-verify) and [reading `ntp-ctl status`](docs/CONFIGURATION.md#understanding-ntp-ctl-status-output)
 - [Troubleshooting FAQ](docs/CONFIGURATION.md#troubleshooting-faq)
+- [IPv6 and the optional fixed IPv6 address](docs/CONFIGURATION.md#ipv6)
 - [Updates and boot persistence](docs/CONFIGURATION.md#what-about-updates--boot-persistence) and [technical details](docs/CONFIGURATION.md#technical-details--caveats)
 - [Rollback](docs/CONFIGURATION.md#rollback-emergency-revert) and [uninstall](docs/CONFIGURATION.md#uninstall--revert-to-stock)
 - [Interrupted runs and safe writes](docs/CONFIGURATION.md#interrupted-runs--safe-writes) and [running the tests](docs/CONFIGURATION.md#running-the-tests)
