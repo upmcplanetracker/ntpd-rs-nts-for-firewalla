@@ -62,6 +62,9 @@ INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
 # (and the apt-get update that apt-get.sh runs first) is not retried until
 # this changes.
 PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
+# "iface address" lines: the fixed IPv6 addresses this script added (see
+# sync_static_ula), so they can be removed again.
+STATIC_ULA_FILE="${STATE_DIR}/static-ula"
 LEGACY_HEALTH_FILE="${STATE_DIR}/last_health"
 LOCK_FILE="${STATE_DIR}/installer.lock"
 LOG_DIR="/log"
@@ -73,6 +76,14 @@ POST_MAIN_DIR="${CONFIG_HOME}/post_main.d"
 FIREWALLA_HOME_DIR="/home/pi/firewalla"
 APT_GET_WRAPPER="${FIREWALLA_HOME_DIR}/scripts/apt-get.sh"
 TMP_BASE="/tmp"
+# Downloaded packages go under /log, not /tmp: on boxes whose root is a RAM
+# overlay, apt-get.sh repeats the install inside overlayroot-chroot, which
+# sees /log (it bind-mounts it) but not this run's /tmp. A .deb in /tmp
+# installs into the overlay only and is gone after a reboot.
+DEB_BASE="${LOG_DIR}"
+# apt-get.sh kills each apt-get after 60 s; wait for the dpkg lock for less
+# than that, so apt fails cleanly instead of being killed mid-install.
+APT_LOCK_TIMEOUT=30
 
 SYSTEMCTL="/usr/bin/systemctl"
 IPTABLES="/sbin/iptables"
@@ -118,7 +129,7 @@ HOSTNAME_RE='^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$'
 
 # The only variables taken from the env file (see load_env).
 ENV_VARS=(NTPD_RS_NTS_SERVERS NTPD_RS_NTS_POOLS NTPD_RS_OBSERVATION_PATH NTPD_RS_VERSION
-          NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER)
+          NTPD_RS_DEB_URL NTPD_RS_DEB_SHA256 NTPD_RS_VERIFY_RESOLVER NTPD_RS_IPV6_ULA_PREFIX)
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -127,6 +138,7 @@ PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
 INTERACTIVE=0
 [ -t 0 ] && INTERACTIVE=1
 WORK_DIR=""
+DEB_DIR=""                # per-run directory under DEB_BASE; removed on exit
 NTPD_SERVICE=""
 CONFIG_CHANGED=0          # set by apply_* when a file the daemon reads changed
 WRITE_CHANGED=0           # set by write_if_changed
@@ -136,6 +148,7 @@ TMP_FILES=()              # temp files next to their targets; removed on exit
 LAN_IFACES=()             # interfaces we serve + intercept on
 LAN_V4_ADDRS=()           # every IPv4 address on those interfaces
 declare -A LAN_V6_TARGET  # iface -> IPv6 address we listen on / DNAT to
+declare -A STATIC_ULA     # iface -> fixed IPv6 address added by this script
 # 1 once a run may change the intercept or the daemon: a failed exit then
 # removes the intercept if ntpd-rs isn't running (see cleanup).
 FAIL_OPEN=0
@@ -164,6 +177,9 @@ cleanup() {
     done
     if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
         rm -rf -- "$WORK_DIR"
+    fi
+    if [ -n "$DEB_DIR" ] && [ -d "$DEB_DIR" ]; then
+        rm -rf -- "$DEB_DIR"
     fi
     if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne "$EXIT_SOURCES_NEED_FIX" ]; then
         log "Script exited with error code ${exit_code}."
@@ -549,6 +565,12 @@ load_env() {
     : "${NTPD_RS_DEB_URL:=}"
     : "${NTPD_RS_DEB_SHA256:=}"
     : "${NTPD_RS_VERIFY_RESOLVER:=1.1.1.1}"
+    : "${NTPD_RS_IPV6_ULA_PREFIX:=}"
+    NTPD_RS_IPV6_ULA_PREFIX="${NTPD_RS_IPV6_ULA_PREFIX,,}"
+    if [ -n "$NTPD_RS_IPV6_ULA_PREFIX" ] \
+       && [[ ! "$NTPD_RS_IPV6_ULA_PREFIX" =~ ^fd[0-9a-f]{2}(:[0-9a-f]{1,4}){2}$ ]]; then
+        die "NTPD_RS_IPV6_ULA_PREFIX must be a ULA /48 written as three groups, e.g. fd12:3456:789a (got '$NTPD_RS_IPV6_ULA_PREFIX')."
+    fi
     is_ip "$NTPD_RS_VERIFY_RESOLVER" \
         || die "NTPD_RS_VERIFY_RESOLVER must be an IP address (got '$NTPD_RS_VERIFY_RESOLVER')."
     if [ -n "$NTPD_RS_DEB_SHA256" ] && [[ ! "$NTPD_RS_DEB_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
@@ -571,6 +593,65 @@ has_ipv4() {
     # Not a pipe into grep -q: under pipefail, grep exiting early can fail the
     # pipeline (SIGPIPE) and drop a LAN interface.
     grep -q ' inet ' <<<"$($IP -4 -o addr show dev "$1" 2>/dev/null || true)"
+}
+
+# Fixed IPv6 target addresses (opt-in, NTPD_RS_IPV6_ULA_PREFIX). With only an
+# ISP-delegated address on a LAN interface, a prefix change between runs
+# leaves the IPv6 DNAT pointing at an address the box no longer has. With a
+# prefix set, LAN interface n gets <prefix>:<n>::123/128 -- only for ntpd-rs
+# to listen on and the DNAT to target: noprefixroute adds no route, and
+# clients never learn it (they keep sending to whatever server they use; the
+# DNAT rewrites it). Re-added every run (addresses are lost at reboot and on
+# Firewalla network restarts, both of which re-run this script). Addresses
+# this script added but no longer wants are removed.
+sync_static_ula() {
+    local iface addr n=0 line want
+    local -a keep=()
+    STATIC_ULA=()
+    if [ -n "${NTPD_RS_IPV6_ULA_PREFIX:-}" ]; then
+        for iface in "${LAN_IFACES[@]}"; do
+            n=$((n + 1))
+            addr="${NTPD_RS_IPV6_ULA_PREFIX}:$(printf '%x' "$n")::123"
+            if $IP -6 addr replace "${addr}/128" dev "$iface" noprefixroute nodad 2>/dev/null; then
+                STATIC_ULA["$iface"]="$addr"
+                keep+=("${iface} ${addr}")
+            else
+                log "WARNING: could not add ${addr} to ${iface}; using its own IPv6 address instead."
+            fi
+        done
+    fi
+    if [ -f "$STATIC_ULA_FILE" ]; then
+        while read -r iface addr; do
+            [ -n "$addr" ] || continue
+            want=0
+            for line in "${keep[@]}"; do
+                [ "$line" != "${iface} ${addr}" ] || want=1
+            done
+            [ "$want" -eq 1 ] || $IP -6 addr del "${addr}/128" dev "$iface" 2>/dev/null || true
+        done < "$STATIC_ULA_FILE"
+    fi
+    if [ "${#keep[@]}" -eq 0 ]; then
+        rm -f -- "$STATIC_ULA_FILE"
+        return 0
+    fi
+    ensure_work_dir
+    printf '%s\n' "${keep[@]}" > "${WORK_DIR}/static-ula"
+    write_if_changed "$STATIC_ULA_FILE" "${WORK_DIR}/static-ula" 644 \
+        || log "WARNING: could not write ${STATIC_ULA_FILE}; --rollback will not know to remove ${keep[*]}."
+}
+
+# --rollback: removes the fixed IPv6 addresses this script added.
+remove_static_ula() {
+    local iface addr rc=0
+    [ -f "$STATIC_ULA_FILE" ] || return 0
+    while read -r iface addr; do
+        [ -n "$addr" ] || continue
+        if grep -qF " ${addr}/128 " <<<"$($IP -6 addr show dev "$iface" 2>/dev/null || true)"; then
+            $IP -6 addr del "${addr}/128" dev "$iface" || { log "ERROR: could not remove ${addr} from ${iface}."; rc=1; }
+        fi
+    done < "$STATIC_ULA_FILE"
+    [ "$rc" -ne 0 ] || rm -f -- "$STATIC_ULA_FILE"
+    return "$rc"
 }
 
 # Interfaces holding an IPv4 default route in routing table $1 ("main" or
@@ -604,6 +685,8 @@ discover_network() {
     fi
     [ "${#LAN_IFACES[@]}" -gt 0 ] || die "No LAN interfaces detected. Cannot configure ntpd-rs."
 
+    sync_static_ula
+
     LAN_V4_ADDRS=()
     LAN_V6_TARGET=()
     for iface in "${LAN_IFACES[@]}"; do
@@ -611,7 +694,12 @@ discover_network() {
             [ -n "$addr" ] && LAN_V4_ADDRS+=("$addr")
         done < <($IP -4 -o addr show dev "$iface" | awk '{print $4}' | cut -d'/' -f1)
 
-        # Prefer a stable ULA (fc00::/7) over a delegated global prefix.
+        # Our fixed address first, then any ULA (fc00::/7), then a delegated
+        # global address (which changes with the ISP's prefix).
+        if [ -n "${STATIC_ULA[$iface]:-}" ]; then
+            LAN_V6_TARGET["$iface"]="${STATIC_ULA[$iface]}"
+            continue
+        fi
         v6="$($IP -6 -o addr show dev "$iface" scope global -tentative -deprecated 2>/dev/null \
               | awk '{print $4}' | cut -d'/' -f1 \
               | awk 'tolower($0) ~ /^f[cd]/ {ula = ula ? ula : $0} !first {first = $0} END {print (ula ? ula : first)}')"
@@ -692,8 +780,9 @@ EOF
     fi
 
     log "Purging: ${to_purge[*]}..."
-    # apt-get.sh can exit non-zero even when apt succeeded, so judge the
-    # result by what dpkg reports afterwards, not by the exit code.
+    # Judged by what dpkg reports afterwards. A non-zero exit with the package
+    # gone means only the copy on the underlying disk failed (RAM-overlay
+    # boxes); the package then returns at reboot and is simply purged again.
     run_apt -nu purge -y "${to_purge[@]}" || true
     local left=0
     for pkg in "${to_purge[@]}"; do
@@ -726,6 +815,13 @@ pkg_present() {
     [[ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" == *" installed" ]]
 }
 
+# apt-get.sh (Firewalla's, AGPL): runs `timeout 60 apt-get update` unless
+# -nu (and exits 1 without installing if that fails), `dpkg --configure -a`,
+# then `timeout 60 apt-get <args>` with the arguments unquoted; on RAM-overlay
+# boxes it repeats that inside overlayroot-chroot (with /log bind-mounted)
+# and exits non-zero if that copy fails. Output also goes to
+# /home/pi/logs/apt-get.log.
+#
 # Every package change goes through Firewalla's apt-get.sh, never plain
 # apt-get or dpkg: on boxes whose root is a RAM overlay, the wrapper also
 # applies the change to the underlying disk (overlayroot-chroot), and it
@@ -853,9 +949,18 @@ record_installed() {
 # Downloads, verifies and installs. Returns non-zero (never exits) on failure.
 # Runs inside an `if`, where set -e is off, so every step is checked explicitly.
 install_package() {
-    local url="$1" deb attempt want_version
+    local url="$1" deb attempt want_version rc
+    local -a update_opt=()
     ensure_work_dir
-    deb="${WORK_DIR}/$(basename "$url")"
+    if [ -z "$DEB_DIR" ]; then
+        DEB_DIR="$(mktemp -d "${DEB_BASE}/ntpd-rs-installer.XXXXXX")" \
+            || { log "ERROR: cannot create a download directory in ${DEB_BASE}."; return 1; }
+        # Readable by apt's _apt sandbox user.
+        chmod 755 "$DEB_DIR" || return 1
+    fi
+    # Fixed name: apt-get.sh passes its arguments on unquoted, so a file name
+    # taken from a custom URL could be split or glob-expanded there.
+    deb="${DEB_DIR}/ntpd-rs.deb"
 
     log "Downloading ntpd-rs from: ${url}"
     download_file "$url" "$deb" || { log "ERROR: download failed."; return 1; }
@@ -867,17 +972,28 @@ install_package() {
     # `dpkg --configure -a` before each attempt, which repairs it.
     for attempt in 1 2 3; do
         log "Install attempt ${attempt}/3..."
-        # apt-get.sh can exit non-zero even when apt succeeded, so judge the
-        # result by what dpkg reports afterwards, not by the exit code.
-        run_apt -y -o DPkg::Lock::Timeout=120 -o Dpkg::Options::=--force-confold \
-            --allow-downgrades install "$deb" || true
+        rc=0
+        run_apt "${update_opt[@]}" -y -o "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT}" \
+            -o Dpkg::Options::=--force-confold --allow-downgrades install "$deb" || rc=$?
         if package_installed && [ "$(installed_version)" = "$want_version" ]; then
+            if [ "$rc" -ne 0 ]; then
+                # apt-get.sh fails after the live install when the copy on the
+                # underlying disk (RAM-overlay boxes) fails, so this version
+                # may not survive a reboot. Leave it unrecorded: the next run
+                # installs it again.
+                log "WARNING: ntpd-rs ${want_version} is running, but apt-get.sh exited ${rc} (see /home/pi/logs/apt-get.log); it may be gone after a reboot. The next run installs it again."
+                return 0
+            fi
             log "ntpd-rs ${want_version} installed."
             # Without the record the next run downloads and reinstalls again.
             record_installed "$url" "$want_version" \
                 || log "WARNING: could not write ${INSTALLED_URL_FILE}; the next run will reinstall the package."
             return 0
         fi
+        # apt-get.sh stops before installing when its `apt-get update` fails
+        # (no WAN yet at boot, one broken repository). A local .deb doesn't
+        # need fresh package lists, so retry without the update.
+        update_opt=(-nu)
         [ "$attempt" -lt 3 ] && sleep 10
     done
     log "ERROR: failed to install ntpd-rs."
@@ -2028,7 +2144,7 @@ mode_rollback() {
     # can't re-install mid-rollback, and the intercept rules go before ntpd-rs
     # stops so LAN NTP is never redirected to a daemon that isn't running.
     for step in disable_hooks remove_intercept_rules stop_ntpd_service \
-                remove_hosts_block unmask_competing_services restore_timesyncd; do
+                remove_static_ula remove_hosts_block unmask_competing_services restore_timesyncd; do
         "$step" || failed+=("$step")
     done
     rm -f -- "$PENDING_RESTART_FILE" "$RESTART_COUNTER_FILE"

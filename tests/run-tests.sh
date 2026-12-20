@@ -47,7 +47,7 @@ setup() {
     source "$SCRIPT"
     set +e
     # Sourced inside a function, the script's `declare -A` is local to setup().
-    declare -gA LAN_V6_TARGET=()
+    declare -gA LAN_V6_TARGET=() STATIC_ULA=()
     CONFIG_HOME="${T}/config"
     ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
     INSTALLED_URL_FILE="${CONFIG_HOME}/ntpd-rs-installed-url"
@@ -63,6 +63,7 @@ setup() {
     INTERCEPT_V4_FILE="${STATE_DIR}/intercept.v4"
     INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
     PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
+    STATIC_ULA_FILE="${STATE_DIR}/static-ula"
     LOCK_FILE="${STATE_DIR}/installer.lock"
     LOG_DIR="${T}/log"
     LOG_FILE="${LOG_DIR}/test.log"
@@ -355,6 +356,43 @@ t_run_apt() (
         "home=/home/pi/firewalla args=install -y x" "$(run_apt install -y x)"
 )
 
+# Package install through apt-get.sh: where the .deb lives, retries, exit codes.
+t_install_package() (
+    setup
+    ensure_work_dir
+    DEB_BASE="${T}/log"
+    local url="https://example.org/ntpd-rs_1.9.0-1_amd64[x].deb" inst=""
+    download_file() { printf 'deb\n' > "$2"; }
+    verify_package() { return 0; }
+    dpkg-deb() { echo "1.9.0-1"; }
+    sleep() { :; }
+    package_installed() { [ -n "$inst" ]; }
+    installed_version() { echo "$inst"; }
+
+    # Attempt 1: apt-get update fails, nothing installed. Attempt 2 (-nu) works.
+    run_apt() {
+        echo "$*" >> "${T}/apt-calls"
+        case " $* " in *" -nu "*) inst="1.9.0-1"; return 0 ;; *) return 1 ;; esac
+    }
+    check "install succeeds after update failure" install_package "$url" 2>/dev/null
+    check "first attempt keeps apt-get update" eval '! head -n1 "${T}/apt-calls" | grep -q -- "-nu"'
+    check "retry skips apt-get update" eval 'sed -n 2p "${T}/apt-calls" | grep -q "^-nu "'
+    check "package downloaded under DEB_BASE (visible in overlayroot-chroot)" \
+        grep -q " ${T}/log/ntpd-rs-installer\.[A-Za-z0-9]*/ntpd-rs\.deb\$" "${T}/apt-calls"
+    check_eq "every attempt waits for the lock less than apt-get.sh's 60 s kill" \
+        "$(wc -l < "${T}/apt-calls")" "$(grep -c "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT} " "${T}/apt-calls")"
+    check "success recorded" [ -s "$INSTALLED_URL_FILE" ]
+
+    # Live install fine, on-disk copy failed: not recorded, so the next run retries.
+    rm -f "$INSTALLED_URL_FILE"
+    inst=""
+    run_apt() { inst="1.9.0-1"; return 1; }
+    check "running version accepted despite wrapper failure" install_package "$url" 2>/dev/null
+    check "wrapper failure leaves the install unrecorded" [ ! -e "$INSTALLED_URL_FILE" ]
+    cleanup 2>/dev/null
+    check_eq "download directory removed on exit" "" "$(find "${T}/log" -name 'ntpd-rs-installer.*')"
+)
+
 t_hooks_and_lock() (
     setup
     SCRIPT_PATH="${T}/elsewhere/my-copy.sh"
@@ -440,6 +478,52 @@ t_restart_tracking() (
         grep -q "^ExecStopPost=-+.* -t nat -F ${NAT_CHAIN}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
     check "drop-in reloads the saved intercept on start" \
         grep -q "^ExecStartPost=-+.*--noflush ${INTERCEPT_V4_FILE}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+)
+
+# Stub of `ip -6 addr replace/del/show` keeping "iface addr" lines in ${T}/addrs.
+make_ip_stub() {
+    cat > "${T}/ip" <<EOF
+#!/bin/bash
+db="${T}/addrs"; touch "\$db"
+[ "\$1" = "-6" ] && [ "\$2" = "addr" ] || exit 0
+case "\$3" in
+    replace) grep -qx "\$6 \$4" "\$db" || echo "\$6 \$4" >> "\$db" ;;
+    del)     grep -vx "\$6 \$4" "\$db" > "\$db.n"; mv "\$db.n" "\$db" ;;
+    show)    awk -v i="\$5" '\$1 == i { print "    inet6 " \$2 " scope global" }' "\$db" ;;
+esac
+EOF
+    chmod +x "${T}/ip"
+    IP="${T}/ip"
+}
+
+t_static_ula() (
+    setup
+    make_ip_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="FD12:3456:789a"\n' >> "$ENV_FILE"
+    load_env 2>/dev/null
+    LAN_IFACES=(br0 br1)
+    sync_static_ula 2>/dev/null
+    check_eq "one fixed address per LAN interface" $'br0 fd12:3456:789a:1::123/128\nbr1 fd12:3456:789a:2::123/128' "$(cat "${T}/addrs")"
+    check_eq "fixed address is the IPv6 target" "fd12:3456:789a:2::123" "${STATIC_ULA[br1]}"
+    sync_static_ula 2>/dev/null
+    check_eq "re-run adds nothing twice" 2 "$(wc -l < "${T}/addrs")"
+
+    LAN_IFACES=(br0)
+    sync_static_ula 2>/dev/null
+    check_eq "address on a no-longer-LAN interface removed" "br0 fd12:3456:789a:1::123/128" "$(cat "${T}/addrs")"
+    check "rollback removes the addresses" remove_static_ula
+    check_eq "no addresses left" "" "$(cat "${T}/addrs")"
+
+    sync_static_ula 2>/dev/null
+    NTPD_RS_IPV6_ULA_PREFIX=""
+    sync_static_ula 2>/dev/null
+    check_eq "option turned off: addresses removed" "" "$(cat "${T}/addrs")"
+    check "option turned off: state file gone" [ ! -e "$STATIC_ULA_FILE" ]
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="2001:db8:1"\n' >> "$ENV_FILE"
+    check_fails "non-ULA prefix rejected" load_env
 )
 
 # A daemon that isn't running must never get the LAN's NTP traffic.
@@ -581,8 +665,8 @@ fi
 
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
-         t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt \
-         t_hooks_and_lock t_restart_tracking t_fail_open t_verify_dns t_rollback t_iptables; do
+         t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
+         t_hooks_and_lock t_restart_tracking t_static_ula t_fail_open t_verify_dns t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"

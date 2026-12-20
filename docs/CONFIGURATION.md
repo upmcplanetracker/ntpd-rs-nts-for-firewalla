@@ -438,6 +438,15 @@ Firewalla runs the script at boot and whenever its services restart, so a run ca
 *   `ntp-ctl` calls and downloads have time limits, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever.
 *   The installer log (`/log/ntpd-rs-installer.log`) is moved to `ntpd-rs-installer.log.1` once it passes 1 MB, so it can't fill Firewalla's `/log` partition. Log times include the UTC offset, since ntpd-rs may step the clock during a run.
 
+### Package Changes (`apt-get.sh`)
+
+Every package change goes through Firewalla's own `/home/pi/firewalla/scripts/apt-get.sh` (its output is in `/home/pi/logs/apt-get.log`), never plain `apt-get` or `dpkg`. What the script relies on:
+
+*   `apt-get.sh` runs `apt-get update` (capped at 60 s) before every call unless given `-nu`, and stops without installing if that fails. The first install attempt keeps the update; the retries skip it, since a local `.deb` doesn't need fresh package lists, so a boot without WAN yet or one broken repository doesn't block the install.
+*   It kills each `apt-get` after 60 s, so the script waits at most 30 s for the dpkg lock and apt fails cleanly instead of being killed mid-install.
+*   On boxes whose root filesystem is a RAM overlay, it repeats the install inside `overlayroot-chroot` so the package is still there after a reboot. That chroot sees `/log` but not `/tmp`, so the package is downloaded to `/log/ntpd-rs-installer.*` (removed at the end of the run). If `apt-get.sh` still fails while the new version is running, the script logs a warning and doesn't record the install, so the next run installs it again.
+*   It passes its arguments to `apt-get` unquoted, so the downloaded file always gets the fixed name `ntpd-rs.deb`.
+
 ### Competing Services Neutralization
 
 Once ntpd-rs is installed **and running**, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). It first asks apt, through `apt-get.sh` (a dry run, `-s`), what that purge would remove; if it would also remove any other package (something that depends on one of them), the purge is skipped with a warning naming those packages. Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. A purge that was skipped or failed is remembered (`/var/lib/ntpd-rs/purge-skipped`) and not retried -- along with the `apt-get update` that `apt-get.sh` runs first -- until those packages' versions change. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
@@ -461,7 +470,9 @@ Note that `/etc/hosts` is system-wide: if the Firewalla's DNS service reads it, 
 
 ### IPv6
 
-If a LAN interface has an IPv6 ULA (`fc00::/7`) or global address, ntpd-rs listens on it and `ip6tables` DNATs that interface's NTP traffic to it. A ULA is preferred because it doesn't change when your ISP's delegated prefix does; if only a global address exists and the prefix changes, the next run of the script picks up the new address. Interfaces without such an address get no IPv6 rule, so IPv6 NTP from them goes out unintercepted rather than being dropped.
+If a LAN interface has an IPv6 ULA (`fc00::/7`) or global address, ntpd-rs listens on it and `ip6tables` DNATs that interface's NTP traffic to it. A ULA is preferred because it doesn't change when your ISP's delegated prefix does. If only a global address exists and the prefix changes, IPv6 NTP from that interface goes nowhere until the script runs again (boot or a Firewalla service restart).
+
+To avoid that, set `NTPD_RS_IPV6_ULA_PREFIX` in the env file to a ULA /48 of your own (three groups starting with `fd`, e.g. `fd12:3456:789a`). The script then adds `<prefix>:1::123/128`, `<prefix>:2::123/128`, ... to the LAN interfaces (in the order it found them) and uses those as the IPv6 targets. The addresses carry no route and are not advertised: clients never see them, the DNAT just has a target that never changes. They are re-added on every run, removed when the option is emptied or an interface stops being a LAN interface, and removed by `--rollback`. Interfaces without such an address get no IPv6 rule, so IPv6 NTP from them goes out unintercepted rather than being dropped.
 
 ### Why 6 Servers?
 
