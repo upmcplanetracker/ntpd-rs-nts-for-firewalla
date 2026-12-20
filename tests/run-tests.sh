@@ -47,7 +47,7 @@ setup() {
     source "$SCRIPT"
     set +e
     # Sourced inside a function, the script's `declare -A` is local to setup().
-    declare -gA LAN_V6_TARGET=()
+    declare -gA LAN_V6_TARGET=() STATIC_ULA=()
     CONFIG_HOME="${T}/config"
     ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
     INSTALLED_URL_FILE="${CONFIG_HOME}/ntpd-rs-installed-url"
@@ -59,6 +59,11 @@ setup() {
     STATE_DIR="${T}/state"
     RESTART_COUNTER_FILE="${STATE_DIR}/restart_counter"
     PENDING_RESTART_FILE="${STATE_DIR}/restart_pending"
+    LAST_GOOD_CONFIG="${STATE_DIR}/ntp.toml.last-good"
+    INTERCEPT_V4_FILE="${STATE_DIR}/intercept.v4"
+    INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
+    PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
+    STATIC_ULA_FILE="${STATE_DIR}/static-ula"
     LOCK_FILE="${STATE_DIR}/installer.lock"
     LOG_DIR="${T}/log"
     LOG_FILE="${LOG_DIR}/test.log"
@@ -85,7 +90,7 @@ t_ip_validation() (
         check "is_ip accepts $a" is_ip "$a"
     done
     for a in 999.1.1.1 1.2.3 1.2.3.4.5 256.0.0.1 ::::: 1:::2 2001:db8::1::2 12345::1 \
-             :1:2:3:4:5:6:7 1:2:3:4:5:6:7: 1:2:3:4:5:6:7 abc ""; do
+             :1:2:3:4:5:6:7 1:2:3:4:5:6:7: 1:2:3:4:5:6:7 abc "" 1.2.3.010 01.2.3.4 1.2.3.00; do
         check_fails "is_ip rejects '$a'" is_ip "$a"
     done
 )
@@ -150,6 +155,16 @@ t_write_if_changed() (
     check "symlink kept" [ -L "${T}/etc/link" ]
     check_eq "symlink target updated" new "$(cat "$real")"
 
+    # rename(2) failing (bind mount) and the in-place write failing too:
+    # the old content must come back, not a truncated file.
+    printf 'keep\n' > "$target"
+    mv() { return 1; }
+    chmod() { [ "$2" != "$(readlink -f "$target")" ] || return 1; command chmod "$@"; }
+    check_fails "in-place fallback failure is reported" write_if_changed "$target" "${T}/src" 644
+    check_eq "in-place fallback failure restores the old content" keep "$(cat "$target")"
+    unset -f mv chmod
+    printf 'new\n' > "$target"
+
     printf 'other\n' > "${T}/src2"
     check_fails "missing source returns failure" write_if_changed "$target" "${T}/does-not-exist" 644
     check_eq "target untouched after failure" new "$(cat "$target")"
@@ -180,6 +195,27 @@ t_load_env_inputs() (
     ln -s "${T}/real.env" "$ENV_FILE"
     load_env 2>/dev/null
     check_eq "symlinked env file resolved to its target" "${T}/real.env" "$ENV_FILE"
+    rm -f "$ENV_FILE"
+    ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
+
+    # The env file can't reach into the script: only ENV_VARS come back.
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'HOSTS_FILE=/tmp/evil\nset +e\nreadonly NTPD_RS_VERSION\n' >> "$ENV_FILE"
+    local hosts_before="$HOSTS_FILE"
+    load_env 2>/dev/null
+    check_eq "script variables can't be overridden" "$hosts_before" "$HOSTS_FILE"
+    check_eq "env value imported" "a.example.org:1.1.1.1" "${NTPD_RS_NTS_SERVERS[0]}"
+    check "readonly in env file doesn't break a reload" eval '(load_env) 2>/dev/null'
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'exit 0\n' | cat - "$ENV_FILE" > "${T}/e" && cat "${T}/e" > "$ENV_FILE"
+    check_fails "env file with exit is an error, not a silent stop" load_env
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_VERSION="1.9.0\n' >> "$ENV_FILE"
+    check_fails "syntax error is an error" load_env
+    (load_env) 2>/dev/null
+    check "source error is written to the log" grep -q 'did not load cleanly' "$LOG_FILE"
 )
 
 # Runs apply_source_fixes on the current env file and prints FIX_CHANGED/FIX_RC.
@@ -294,9 +330,19 @@ t_purge_guard() (
     neutralize_conflicts 2>/dev/null
     check "dry run goes through the wrapper, without apt-get update" grep -qx -- '-nu -s purge chrony' "${T}/apt-calls"
     check_fails "purge skipped when it would remove another package" grep -q -- 'purge -y' "${T}/apt-calls"
+    check "skipped purge is remembered" [ -s "$PURGE_MEMO_FILE" ]
+    : > "${T}/apt-calls"
+    neutralize_conflicts 2>/dev/null
+    check_eq "remembered skip: no apt call (no apt-get update) next run" "" "$(cat "${T}/apt-calls")"
+
+    rm -f "$PURGE_MEMO_FILE"
     printf 'Purg chrony:amd64 [4.2]\n' > "${T}/sim"
     neutralize_conflicts 2>/dev/null
     check "purge runs when only our packages go" grep -qx -- '-nu purge -y chrony' "${T}/apt-calls"
+    check "failed purge (package still there) is remembered" [ -s "$PURGE_MEMO_FILE" ]
+    pkg_present() { return 1; }
+    neutralize_conflicts 2>/dev/null
+    check "nothing left to purge clears the memo" [ ! -e "$PURGE_MEMO_FILE" ]
 )
 
 t_run_apt() (
@@ -308,6 +354,43 @@ t_run_apt() (
     chmod +x "$APT_GET_WRAPPER"
     check_eq "wrapper gets FIREWALLA_HOME although sudo cleared it" \
         "home=/home/pi/firewalla args=install -y x" "$(run_apt install -y x)"
+)
+
+# Package install through apt-get.sh: where the .deb lives, retries, exit codes.
+t_install_package() (
+    setup
+    ensure_work_dir
+    DEB_BASE="${T}/log"
+    local url="https://example.org/ntpd-rs_1.9.0-1_amd64[x].deb" inst=""
+    download_file() { printf 'deb\n' > "$2"; }
+    verify_package() { return 0; }
+    dpkg-deb() { echo "1.9.0-1"; }
+    sleep() { :; }
+    package_installed() { [ -n "$inst" ]; }
+    installed_version() { echo "$inst"; }
+
+    # Attempt 1: apt-get update fails, nothing installed. Attempt 2 (-nu) works.
+    run_apt() {
+        echo "$*" >> "${T}/apt-calls"
+        case " $* " in *" -nu "*) inst="1.9.0-1"; return 0 ;; *) return 1 ;; esac
+    }
+    check "install succeeds after update failure" install_package "$url" 2>/dev/null
+    check "first attempt keeps apt-get update" eval '! head -n1 "${T}/apt-calls" | grep -q -- "-nu"'
+    check "retry skips apt-get update" eval 'sed -n 2p "${T}/apt-calls" | grep -q "^-nu "'
+    check "package downloaded under DEB_BASE (visible in overlayroot-chroot)" \
+        grep -q " ${T}/log/ntpd-rs-installer\.[A-Za-z0-9]*/ntpd-rs\.deb\$" "${T}/apt-calls"
+    check_eq "every attempt waits for the lock less than apt-get.sh's 60 s kill" \
+        "$(wc -l < "${T}/apt-calls")" "$(grep -c "DPkg::Lock::Timeout=${APT_LOCK_TIMEOUT} " "${T}/apt-calls")"
+    check "success recorded" [ -s "$INSTALLED_URL_FILE" ]
+
+    # Live install fine, on-disk copy failed: not recorded, so the next run retries.
+    rm -f "$INSTALLED_URL_FILE"
+    inst=""
+    run_apt() { inst="1.9.0-1"; return 1; }
+    check "running version accepted despite wrapper failure" install_package "$url" 2>/dev/null
+    check "wrapper failure leaves the install unrecorded" [ ! -e "$INSTALLED_URL_FILE" ]
+    cleanup 2>/dev/null
+    check_eq "download directory removed on exit" "" "$(find "${T}/log" -name 'ntpd-rs-installer.*')"
 )
 
 t_hooks_and_lock() (
@@ -380,6 +463,117 @@ t_restart_tracking() (
     touch "${T}/fail-restart"
     check_fails "failed start exits non-zero" apply_and_enforce
     check_eq "previous ntp.toml restored after a failed start" "$good" "$(cat "$NTPD_CONFIG")"
+
+    # An earlier run wrote a config and died before restarting: this run has
+    # no copy of its own, so the last config ntpd-rs started on comes back.
+    check_eq "last-good copy saved after a successful start" "$good" "$(cat "$LAST_GOOD_CONFIG")"
+    printf '# half-applied\n' > "$NTPD_CONFIG"
+    PREV_NTP_CONFIG=""
+    NTPD_SERVICE=ntpd-rs
+    rm -f "${T}/fail-restart"
+    restore_previous_config 2>/dev/null
+    check_eq "last-good config restored when the run has no copy" "$good" "$(cat "$NTPD_CONFIG")"
+
+    check "drop-in stops the intercept with the daemon" \
+        grep -q "^ExecStopPost=-+.* -t nat -F ${NAT_CHAIN}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+    check "drop-in reloads the saved intercept on start" \
+        grep -q "^ExecStartPost=-+.*--noflush ${INTERCEPT_V4_FILE}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+)
+
+# Stub of `ip -6 addr replace/del/show` keeping "iface addr" lines in ${T}/addrs.
+make_ip_stub() {
+    cat > "${T}/ip" <<EOF
+#!/bin/bash
+db="${T}/addrs"; touch "\$db"
+[ "\$1" = "-6" ] && [ "\$2" = "addr" ] || exit 0
+case "\$3" in
+    replace) grep -qx "\$6 \$4" "\$db" || echo "\$6 \$4" >> "\$db" ;;
+    del)     grep -vx "\$6 \$4" "\$db" > "\$db.n"; mv "\$db.n" "\$db" ;;
+    show)    awk -v i="\$5" '\$1 == i { print "    inet6 " \$2 " scope global" }' "\$db" ;;
+esac
+EOF
+    chmod +x "${T}/ip"
+    IP="${T}/ip"
+}
+
+t_static_ula() (
+    setup
+    make_ip_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="FD12:3456:789a"\n' >> "$ENV_FILE"
+    load_env 2>/dev/null
+    LAN_IFACES=(br0 br1)
+    sync_static_ula 2>/dev/null
+    check_eq "one fixed address per LAN interface" $'br0 fd12:3456:789a:1::123/128\nbr1 fd12:3456:789a:2::123/128' "$(cat "${T}/addrs")"
+    check_eq "fixed address is the IPv6 target" "fd12:3456:789a:2::123" "${STATIC_ULA[br1]}"
+    sync_static_ula 2>/dev/null
+    check_eq "re-run adds nothing twice" 2 "$(wc -l < "${T}/addrs")"
+
+    LAN_IFACES=(br0)
+    sync_static_ula 2>/dev/null
+    check_eq "address on a no-longer-LAN interface removed" "br0 fd12:3456:789a:1::123/128" "$(cat "${T}/addrs")"
+    check "rollback removes the addresses" remove_static_ula
+    check_eq "no addresses left" "" "$(cat "${T}/addrs")"
+
+    sync_static_ula 2>/dev/null
+    NTPD_RS_IPV6_ULA_PREFIX=""
+    sync_static_ula 2>/dev/null
+    check_eq "option turned off: addresses removed" "" "$(cat "${T}/addrs")"
+    check "option turned off: state file gone" [ ! -e "$STATIC_ULA_FILE" ]
+
+    write_env '  "a.example.org:1.1.1.1"'
+    printf 'NTPD_RS_IPV6_ULA_PREFIX="2001:db8:1"\n' >> "$ENV_FILE"
+    check_fails "non-ULA prefix rejected" load_env
+)
+
+# A daemon that isn't running must never get the LAN's NTP traffic.
+t_fail_open() (
+    setup
+    make_systemctl_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    load_env 2>/dev/null
+    LAN_IFACES=(br0); LAN_V4_ADDRS=(192.168.1.1); LAN_V6_TARGET=()
+    ntp_ctl_bin() { :; }
+    apply_intercept_rules() { touch "${T}/intercept-on"; }
+    intercept_off() { touch "${T}/intercept-off"; }
+    rm -f "${T}/active"
+    printf '9\n' > "$RESTART_COUNTER_FILE"   # restart budget used up
+
+    (apply_and_enforce >/dev/null 2>&1)
+    check "dead daemon: intercept not installed" [ ! -e "${T}/intercept-on" ]
+    check_fails "dead daemon: run fails" apply_and_enforce
+    (FAIL_OPEN=1; NTPD_SERVICE=ntpd-rs; false; cleanup >/dev/null 2>&1)
+    check "failed run with dead daemon: intercept turned off" [ -e "${T}/intercept-off" ]
+    check "fresh box: timesyncd started as a fallback" grep -q '^start systemd-timesyncd' "${T}/systemctl.calls"
+
+    rm -f "${T}/intercept-off"
+    touch "${T}/active"
+    (FAIL_OPEN=1; NTPD_SERVICE=ntpd-rs; false; cleanup >/dev/null 2>&1)
+    check "failed run with running daemon: intercept kept" [ ! -e "${T}/intercept-off" ]
+    rm -f "${T}/active"
+    (FAIL_OPEN=0; false; cleanup >/dev/null 2>&1)
+    check "not armed (e.g. --verify-sources): intercept kept" [ ! -e "${T}/intercept-off" ]
+)
+
+# Resolver down or a lost packet must not look like dead servers.
+t_verify_dns() (
+    setup
+    write_env '  "pinned.example.org:192.0.2.1"
+  "unpinned.example.org"'
+    load_env 2>/dev/null
+    dig() { return 9; }            # no answer from the resolver
+    nts_ke_probe_once() { PROBE_REASON="no response on 4460"; return 1; }
+    verify_sources >/dev/null 2>&1
+    check_eq "resolver down: only the pinned server is judged" 1 "${#VERIFY_ACTIONS[@]}"
+    check_fails "resolver down: no 'does not resolve' claim" grep -q 'does not resolve' <<<"${VERIFY_ACTIONS[0]}"
+
+    local calls=0
+    nts_ke_probe_once() { calls=$((calls + 1)); PROBE_REASON="no response on 4460"; [ "$calls" -ge 2 ]; }
+    check "timed-out probe is retried once" nts_ke_probe 192.0.2.1 pinned.example.org
+    calls=0
+    nts_ke_probe_once() { calls=$((calls + 1)); PROBE_REASON="connection refused on 4460"; return 1; }
+    nts_ke_probe 192.0.2.1 pinned.example.org
+    check_eq "refused probe is not retried" 1 "$calls"
 )
 
 t_iptables() (
@@ -411,7 +605,18 @@ t_iptables() (
 
     # Legacy rule from older versions of the script.
     iptables -t nat -A PREROUTING -i br9 -p udp -m udp --dport 123 -j REDIRECT --to-ports 123
+    # What the unit's ExecStartPost/ExecStopPost do with the saved payload.
+    INTERCEPT_V4_FILE="${T}/intercept.v4"
+    IPTABLES_RESTORE="$(command -v iptables-restore)"
+    apply_intercept_rules >/dev/null 2>&1
+    check "payload saved for ExecStartPost" grep -q -- "-A ${NAT_CHAIN} -i br0" "$INTERCEPT_V4_FILE"
+    iptables -w 5 -t nat -F "$NAT_CHAIN"
+    iptables-restore -w 5 --noflush "$INTERCEPT_V4_FILE"
+    check_eq "ExecStartPost restore brings the rules back" 1 "$(iptables -t nat -S "$NAT_CHAIN" | grep -c -- '-A ')"
+    check_eq "restore doesn't add a second jump" 1 "$(iptables -t nat -S PREROUTING | grep -c -- "-j ${NAT_CHAIN}\$")"
+
     check "remove_intercept_rules reports success" eval 'remove_intercept_rules 2>/dev/null'
+    check "saved payload removed" [ ! -e "$INTERCEPT_V4_FILE" ]
     check_fails "chain gone" iptables -t nat -S "$NAT_CHAIN"
     check_fails "legacy rule gone" eval 'iptables -t nat -S PREROUTING | grep -q br9'
 )
@@ -460,8 +665,8 @@ fi
 
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
-         t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt \
-         t_hooks_and_lock t_restart_tracking t_rollback t_iptables; do
+         t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
+         t_hooks_and_lock t_restart_tracking t_static_ula t_fail_open t_verify_dns t_rollback t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
