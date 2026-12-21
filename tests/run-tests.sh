@@ -1118,6 +1118,45 @@ t_protect_output() (
     check "log still writes the log file" grep -q "after the reader left" "$LOG_FILE"
 )
 
+t_env_backup_rotation() (
+    # Backups of the env file are capped at ENV_BACKUP_KEEP, newest kept, by name stamp.
+    setup
+    local i b
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    ENV_BACKUP_KEEP=3
+    for i in 01 02 03 04 05; do
+        printf 'old %s\n' "$i" > "${ENV_FILE}.bak-20261201-0000${i}"
+        touch -d "2020-01-${i}" "${ENV_FILE}.bak-20261201-0000${i}"
+    done
+    # Reverse mtimes: ordering must come from the name, not the mtime (cp -p).
+    touch -d 2030-01-01 "${ENV_FILE}.bak-20261201-000001"
+    printf 'pid\n' > "${ENV_FILE}.bak-20261201-000005-42"
+    : > "${ENV_FILE}.bak-notes"
+    mkdir "${ENV_FILE}.bak-20261201-000000"
+    : > "${CONFIG_HOME}/other.env.bak-20261201-000000"
+
+    prune_env_backups >/dev/null 2>&1
+    check_eq "prune: newest 3 kept" \
+        "ntpd-rs.env.bak-20261201-000004 ntpd-rs.env.bak-20261201-000005 ntpd-rs.env.bak-20261201-000005-42" \
+        "$(cd "$CONFIG_HOME" && find . -maxdepth 1 -type f -name 'ntpd-rs.env.bak-2*' -printf '%f\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+    check "prune: non-matching file left alone" [ -f "${ENV_FILE}.bak-notes" ]
+    check "prune: directory left alone" [ -d "${ENV_FILE}.bak-20261201-000000" ]
+    check "prune: other file's backup left alone" [ -f "${CONFIG_HOME}/other.env.bak-20261201-000000" ]
+
+    backup_env_file >/dev/null 2>&1
+    b="$ENV_BACKUP"
+    check "backup: new file exists" [ -f "$b" ]
+    check "backup: holds the env content" cmp -s "$ENV_FILE" "$b"
+    check_eq "backup: count stays at the cap" 3 \
+        "$(find "$CONFIG_HOME" -maxdepth 1 -type f -name 'ntpd-rs.env.bak-2*' | wc -l)"
+    check_fails "backup: oldest removed" [ -e "${ENV_FILE}.bak-20261201-000004" ]
+
+    ENV_BACKUP_KEEP=10
+    prune_env_backups >/dev/null 2>&1
+    check_eq "prune under cap: nothing removed" 3 \
+        "$(find "$CONFIG_HOME" -maxdepth 1 -type f -name 'ntpd-rs.env.bak-2*' | wc -l)"
+)
+
 t_standalone() (
     # The script needs nothing from firewalla-nts-top: the new options are optional
     # and every default path behaves as before.
@@ -1136,7 +1175,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_machine_args t_lock_wait t_protect_output t_standalone t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"

@@ -41,6 +41,9 @@ CANONICAL_NAME="install_and_enforce_ntpd-rs.sh"
 # script must still have at boot therefore lives under CONFIG_HOME.
 CONFIG_HOME="/home/pi/.firewalla/config"
 ENV_FILE="${CONFIG_HOME}/ntpd-rs.env"
+# Backups of ENV_FILE (ntpd-rs.env.bak-YYYYMMDD-HHMMSS[-PID]) kept next to it;
+# older ones are deleted, on each new backup and on every default run.
+ENV_BACKUP_KEEP=7
 LEGACY_ENV_FILE="/etc/ntpd-rs.env"
 LEGACY_URL_FILE="${CONFIG_HOME}/ntpd-rs-url.conf"
 LEGACY_ETC_URL_FILE="/etc/ntpd-rs-url.conf"
@@ -2102,6 +2105,38 @@ BEGIN {
 }
 '
 
+# Copies ENV_FILE to ${ENV_FILE}.bak-YYYYMMDD-HHMMSS (-PID if that exists),
+# then prunes old backups. Sets ENV_BACKUP to the new path; returns 1 (and
+# leaves ENV_BACKUP empty) if the copy fails.
+backup_env_file() {
+    ENV_BACKUP="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$ENV_BACKUP" ] || ENV_BACKUP="${ENV_BACKUP}-$$"
+    if ! cp -p -- "$ENV_FILE" "$ENV_BACKUP"; then
+        ENV_BACKUP=""
+        return 1
+    fi
+    prune_env_backups || true
+}
+
+# Deletes all but the newest ENV_BACKUP_KEEP backups of ENV_FILE. Only regular
+# files whose name is exactly the backup pattern are touched. The stamp in the
+# name orders them (cp -p keeps the old content's mtime, so mtime can't).
+prune_env_backups() {
+    local dir base re f n
+    local -a backups=()
+    dir="$(dirname -- "$ENV_FILE")"
+    base="$(basename -- "$ENV_FILE")"
+    [ -d "$dir" ] || return 0
+    re="^${base//./\\.}\\.bak-[0-9]{8}-[0-9]{6}(-[0-9]+)?\$"
+    while IFS= read -r -d '' f; do
+        [[ "${f##*/}" =~ $re ]] && backups+=("$f")
+    done < <(find "$dir" -maxdepth 1 -type f -name "${base}.bak-*" -print0 | sort -z)
+    n=$(( ${#backups[@]} - ENV_BACKUP_KEEP ))
+    [ "$n" -gt 0 ] || return 0
+    rm -f -- "${backups[@]:0:n}" || return 1
+    log "Removed ${n} old backup(s) of ${ENV_FILE}; kept the newest ${ENV_BACKUP_KEEP}."
+}
+
 # Rewrites ENV_FILE from VERIFY_ACTIONS: stale IPs are replaced, dead entries
 # are commented out with a dated reason. Only entries inside
 # NTPD_RS_NTS_SERVERS=( ) are touched; the rest of the file -- including
@@ -2165,9 +2200,8 @@ apply_source_fixes() {
         die "Editing ${ENV_FILE} did not produce the expected server list (unusual layout?); it was NOT changed. Apply the changes listed above by hand."
     fi
 
-    backup="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-    [ ! -e "$backup" ] || backup="${backup}-$$"
-    cp -p -- "$ENV_FILE" "$backup"
+    backup_env_file || die "Cannot back up ${ENV_FILE}; it was not changed."
+    backup="$ENV_BACKUP"
     write_if_changed "$ENV_FILE" "$tmp" "$(stat -c '%a' "$ENV_FILE")"
     FIX_CHANGED=1
     log "Updated ${ENV_FILE} (backup: ${backup}):"
@@ -2309,6 +2343,8 @@ release_lock() {
 mode_enforce() {
     local cli_url="$1" url
     load_env
+    # Boot runs also clear backups piled up before rotation existed.
+    prune_env_backups || log "Could not prune old backups of ${ENV_FILE}."
     discover_network
     url="$(resolve_package_url "$cli_url")"
     validate_url "$url"
@@ -2757,9 +2793,8 @@ mode_install_env() {
         mode=644
         if [ -f "$ENV_FILE" ]; then
             mode="$(stat -c '%a' -- "$ENV_FILE")"
-            backup="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-            [ ! -e "$backup" ] || backup="${backup}-$$"
-            cp -p -- "$ENV_FILE" "$backup" || die "Cannot back up ${ENV_FILE}; it was not changed."
+            backup_env_file || die "Cannot back up ${ENV_FILE}; it was not changed."
+            backup="$ENV_BACKUP"
         fi
         mkdir -p -- "$(dirname -- "$ENV_FILE")"
         write_if_changed "$ENV_FILE" "$cand" "$mode" || die "Could not write ${ENV_FILE}; it was left unchanged."
