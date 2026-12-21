@@ -69,6 +69,7 @@ setup() {
     ULA_PREFIX_FILE="${CONFIG_HOME}/ntpd-rs-ipv6-ula-prefix"
     SYS_IPV6_DIR="${T}/sys-ipv6"
     APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
+    LAST_INSTALL_FILE="${STATE_DIR}/last-install.json"
     LEGACY_ENV_FILE="${T}/legacy/ntpd-rs.env"
     LOCK_FILE="${STATE_DIR}/installer.lock"
     LOG_DIR="${T}/log"
@@ -950,6 +951,14 @@ t_machine_interface() (
     check_eq "status: hosts block absent" false "$(jq -r .hosts_block <<<"$out")"
     check_eq "status: competing services listed" '["ntp","ntpdate","systemd-timesyncd","ntp-systemd-netif","chrony","chronyd","ntpsec"]' "$(jq -c .competing_active <<<"$out")"
     check "status: wrote no log file" [ ! -e "$LOG_FILE" ]
+    check_eq "status: env not legacy" false "$(jq -r .env.legacy <<<"$out")"
+    check "status: lists its features" jqq '.features | index("lock-wait") and index("last-install")' <<<"$out"
+    check_eq "status: no last install yet" null "$(jq -c .last_install <<<"$out")"
+    printf '{"api":1,"started":1,"rc":0}\n' > "$LAST_INSTALL_FILE"
+    check_eq "status: last install passed on" 0 "$(jq -r .last_install.rc <<<"$(mode_status 2>/dev/null)")"
+    printf 'garbage"}\n' > "$LAST_INSTALL_FILE"
+    check_eq "status: damaged last install is null" null "$(jq -c .last_install <<<"$(mode_status 2>/dev/null)")"
+    rm -f "$LAST_INSTALL_FILE"
     printf '%s\n' "$sha" > "$APPLIED_ENV_FILE"
     check_eq "status: applied marker matches" false "$(jq -r .applied.pending <<<"$(mode_status 2>/dev/null)")"
     printf '%s\n' "$(printf x | sha256sum | cut -d' ' -f1)" > "$APPLIED_ENV_FILE"
@@ -958,7 +967,11 @@ t_machine_interface() (
     out="$(mode_status 2>/dev/null)"
     check_eq "status: broken env reported, not fatal" false "$(jq -r .env.valid <<<"$out")"
     check "status: broken env has an error" jqq '.env.errors | length > 0' <<<"$out"
-    rm -f "$ENV_FILE"
+    mkdir -p "$(dirname "$LEGACY_ENV_FILE")"
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    mv "$ENV_FILE" "$LEGACY_ENV_FILE"
+    check_eq "status: legacy env flagged" true "$(jq -r .env.legacy <<<"$(mode_status 2>/dev/null)")"
+    rm -f "$LEGACY_ENV_FILE"
     out="$(mode_status 2>/dev/null)"
     check_eq "status: missing env" false "$(jq -r .env.exists <<<"$out")"
     check "status: missing env has an error" jqq '.env.errors[0] | test("not found")' <<<"$out"
@@ -1017,6 +1030,28 @@ t_install_env() (
     out="$(mode_install_env "$cand" "$sha" 1 2>/dev/null)"
     check "--apply runs the update" [ -e "${T}/applied.calls" ]
 
+    # The outcome is recorded however the run ends (cleanup runs on exit).
+    rm -f "$LAST_INSTALL_FILE"
+    sha="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    printf '# record test\n' >> "$cand"
+    ( trap cleanup EXIT; mode_install_env "$cand" "$sha" 0 ) >/dev/null 2>&1
+    check "record: written" jqq . "$LAST_INSTALL_FILE"
+    check_eq "record: installed" true "$(jq -r .installed "$LAST_INSTALL_FILE")"
+    check_eq "record: rc" 0 "$(jq -r .rc "$LAST_INSTALL_FILE")"
+    check "record: backup named" jqq '.backup | test("bak-")' "$LAST_INSTALL_FILE"
+    check_eq "record: live hash" "$(sha256sum "$ENV_FILE" | cut -d' ' -f1)" "$(jq -r .env_sha256 "$LAST_INSTALL_FILE")"
+    ( trap cleanup EXIT; mode_install_env "$cand" "$(printf y | sha256sum | cut -d' ' -f1)" 0 ) >/dev/null 2>&1
+    check_eq "record: refusal recorded as not installed" false "$(jq -r .installed "$LAST_INSTALL_FILE")"
+    check_eq "record: refusal rc" 1 "$(jq -r .rc "$LAST_INSTALL_FILE")"
+    mode_update_config() { die "apply failed"; }
+    sha="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    printf '# apply fails\n' >> "$cand"
+    ( trap cleanup EXIT; FAIL_OPEN=0; mode_install_env "$cand" "$sha" 1 ) >/dev/null 2>&1
+    check_eq "record: failed apply keeps installed=true" true "$(jq -r .installed "$LAST_INSTALL_FILE")"
+    check_eq "record: failed apply rc" 1 "$(jq -r .rc "$LAST_INSTALL_FILE")"
+    check_eq "record: apply requested" true "$(jq -r .apply "$LAST_INSTALL_FILE")"
+    mode_update_config() { echo applied >> "${T}/applied.calls"; }
+
     rm -f "$ENV_FILE"
     out="$(mode_install_env "$cand" none 0 2>/dev/null)"
     check_eq "fresh install: changed" true "$(jq -r .changed <<<"$out")"
@@ -1043,6 +1078,53 @@ t_machine_args() (
     check_fails "--status with another mode" main --status --json --rollback
     check_fails "--install-env needs a value" main --install-env
     check "usage lists the new modes" grep -q -e '--install-env FILE --expect-sha' "$SCRIPT"
+    check_fails "--lock-wait needs a value" main --update-config --lock-wait
+    check_fails "--lock-wait rejects text" main --update-config --lock-wait soon
+    check_fails "--lock-wait rejects > 3600" main --update-config --lock-wait 3601
+    check_fails "--lock-wait not with --status" main --status --json --lock-wait 5
+    check_fails "--lock-wait not with --validate" main --validate --env /x --json --lock-wait 5
+)
+
+t_lock_wait() (
+    setup
+    SCRIPT_PATH="$SCRIPT"
+    exec 8>"$LOCK_FILE"
+    flock 8
+    LOCK_WAIT_SECONDS=0
+    local start
+    start="$(date +%s)"
+    check_fails "--lock-wait 0: busy lock fails at once" acquire_lock update
+    check "--lock-wait 0: did not wait" [ $(( $(date +%s) - start )) -lt 3 ]
+    LOCK_WAIT_SECONDS=1
+    check_fails "--lock-wait 1: gives up after a second" acquire_lock update
+    flock -u 8
+    LOCK_WAIT_SECONDS=0
+    check "--lock-wait 0: free lock is taken" acquire_lock update
+)
+
+t_protect_output() (
+    setup
+    local marker="${T}/finished"
+    # Without a terminal, a reader that goes away must not end the run (set -e on).
+    ( set -e; protect_output; sleep 0.3; log "after the reader left"; echo stdout-line
+      printf 'x\n'; touch "$marker" ) 2>&1 | true
+    sleep 0.5
+    check "run finishes after its reader went away" [ -e "$marker" ]
+    rm -f "$marker"
+    ( set -e; sleep 0.3; echo stdout-line; touch "$marker" ) | true
+    sleep 0.5
+    check_fails "control: unprotected run dies on the closed pipe" [ -e "$marker" ]
+    check_eq "output still arrives when someone reads it" "hello" "$( ( protect_output; echo hello ) | cat )"
+    check "log still writes the log file" grep -q "after the reader left" "$LOG_FILE"
+)
+
+t_standalone() (
+    # The script needs nothing from firewalla-nts-top: the new options are optional
+    # and every default path behaves as before.
+    setup
+    check "no reference to nts-top code" bash -c "! grep -n 'ntstop' \"\$1\"" _ "$SCRIPT"
+    check "help works without a tool" bash -c 'bash "$1" --help >/dev/null' _ "$SCRIPT"
+    check_eq "default lock wait unchanged" 900 "$LOCK_WAIT_SECONDS"
 )
 
 # ─────────────────── MAIN ──────────────────────
@@ -1054,7 +1136,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_machine_args t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_machine_args t_lock_wait t_protect_output t_standalone t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"

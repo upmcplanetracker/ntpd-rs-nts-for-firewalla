@@ -549,7 +549,15 @@ For tools that manage the box over SSH, such as [firewalla-nts-top](https://gith
 | `sudo SCRIPT --validate --env FILE --json` | Runs the normal env-file checks on a copy of `FILE` and prints `{"ok": ..., "errors": [...], "warnings": [...], "config": {...}}`. `FILE` must be an absolute path to a regular file (not a symlink) of at most 256 KiB. Changes nothing. |
 | `sudo SCRIPT --install-env FILE --expect-sha SHA [--apply]` | Validates `FILE`, then replaces `ntpd-rs.env` with it only if the live file still has the sha256 `SHA` (`none` if there is no live file). A backup `ntpd-rs.env.bak-YYYYMMDD-HHMMSS` is kept next to it, as with `--verify-sources --fix`. With `--apply` it then applies the file like `--update-config`. Prints `{"installed": true, "changed": ..., "backup": ...}` before the apply starts. |
 
-`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly.
+| `--lock-wait SECONDS` | With any mode that changes something: wait at most this long (0-3600, `0` = not at all) for another run of the script instead of the default 15 minutes. |
+
+`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
+
+`--install-env` writes its outcome to `/var/lib/ntpd-rs/last-install.json` however it ends -- refused, installed, or installed with a failed apply -- with `installed`, `changed`, `backup`, `apply`, `rc` and the live file's `env_sha256`. A tool that lost its connection can read it back through `--status`.
+
+Runs started without a terminal (Firewalla's boot hook, a tool over SSH) keep going when whoever reads their output goes away; before, a dropped SSH session could stop a run between installing the env file and applying it. On a terminal, a hang-up still ends the run.
+
+None of this is needed for normal use: the script works on its own exactly as described above.
 
 A successful apply records the sha256 of the env file it used in `/var/lib/ntpd-rs/applied-env.sha256`. `--status` compares it with the live file (`applied.pending`), so a change that was saved but not applied yet is visible. `--rollback` removes the marker.
 

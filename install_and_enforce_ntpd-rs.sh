@@ -152,6 +152,13 @@ MAX_ENV_BYTES=262144
 # sha256 of the env file the last successful apply used; --status compares it
 # with the live file to report a change that is saved but not applied yet.
 APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
+# Outcome of the last --install-env (JSON, written when it exits, also after a
+# failed apply), so a tool that lost its SSH connection can learn what happened.
+LAST_INSTALL_FILE="${STATE_DIR}/last-install.json"
+# Optional extras of the machine interface, listed in --status as "features".
+SCRIPT_FEATURES=(lock-wait last-install protect-output)
+# Set while --install-env runs; read by cleanup to record its outcome.
+INSTALL_RECORD=""
 
 COMPETING_SERVICES=(ntp ntpdate systemd-timesyncd ntp-systemd-netif chrony chronyd ntpsec)
 PURGE_PACKAGES=(chrony ntpsec ntp ntpdate)
@@ -183,8 +190,30 @@ log() {
     # With the UTC offset: the clock may be stepped by ntpd-rs itself, and
     # local times repeat at the end of DST.
     msg="[$(date '+%Y-%m-%d %H:%M:%S %z')] $*"
-    printf '%s\n' "$msg" >&2
+    # A reader that went away (dropped SSH session) must not end the run here.
+    printf '%s\n' "$msg" >&2 2>/dev/null || true
     printf '%s\n' "$msg" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+# Keeps a run going when whoever reads its output goes away (an SSH session
+# without a terminal dropped, a tool killed). Without this, the next write ends
+# the run half way: SIGPIPE, or EPIPE under set -e. stdout and stderr are routed
+# through relays that keep reading and drop the output once it can't be
+# delivered. Not used on a terminal: there a hang-up ends the run on purpose.
+protect_output() {
+    [ -t 1 ] || [ -t 2 ] && return 0
+    trap '' PIPE
+    exec 1> >(relay_lines 1) 2> >(relay_lines 2)
+}
+
+# Copies stdin to file descriptor $1 line by line, ignoring write errors.
+relay_lines() {
+    local line
+    # fd 3 = where the output goes; errors about it (the reader is gone) go nowhere.
+    exec 3>&"$1" 2>/dev/null
+    while IFS= read -r line || [ -n "$line" ]; do
+        printf '%s\n' "$line" >&3 || :
+    done
 }
 
 die() {
@@ -194,6 +223,9 @@ die() {
 
 cleanup() {
     local exit_code=$? f
+    if [ -n "$INSTALL_RECORD" ]; then
+        finish_install_record "$exit_code"
+    fi
     for f in "${TMP_FILES[@]}"; do
         rm -f -- "$f"
     done
@@ -256,6 +288,7 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
        sudo ${SCRIPT_PATH} --status --json
        sudo ${SCRIPT_PATH} --validate --env FILE --json
        sudo ${SCRIPT_PATH} --install-env FILE --expect-sha SHA|none [--apply]
+       (any mode that changes something also takes [--lock-wait SECONDS])
 
   (no options)      Install ntpd-rs if needed, apply ${ENV_FILE}, enforce NTP intercept.
                     The package comes from NTPD_RS_VERSION / NTPD_RS_DEB_URL in ${ENV_FILE};
@@ -289,6 +322,10 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
                     Validate FILE, then replace ${ENV_FILE} with it if the live file still has the
                     sha256 SHA ("none": there is no live file), keeping a backup next to it.
                     With --apply, also apply it like --update-config. Prints one JSON line.
+                    The outcome (also of a failed apply) is kept in ${LAST_INSTALL_FILE}.
+  --lock-wait SECONDS
+                    How long to wait for another run of this script (default ${LOCK_WAIT_SECONDS};
+                    0 = fail at once). For tools that would rather retry than wait.
   -h, --help        Show this help.
 
 Only ntpd-rs 1.x is supported. ntpd-rs 2.x (renamed "Statime") uses an incompatible
@@ -2225,12 +2262,34 @@ record_applied_env() {
         || log "WARNING: could not record which env file was applied (${APPLIED_ENV_FILE})."
 }
 
+# Writes LAST_INSTALL_FILE from INSTALL_RECORD (the fields known so far, a
+# JSON object body) plus the exit code $1 and the live env file's hash.
+finish_install_record() {
+    local rc="$1" sha=null tmp
+    if [ -f "$ENV_FILE" ]; then
+        sha="$(json_str "$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)")"
+    fi
+    mkdir -p -- "$STATE_DIR" 2>/dev/null || return 0
+    tmp="${LAST_INSTALL_FILE}.tmp.$$"
+    if printf '{"api":%s,%s,"finished":%s,"rc":%s,"env_sha256":%s}\n' \
+        "$SCRIPT_API" "$INSTALL_RECORD" "$(date +%s)" "$rc" "$sha" > "$tmp" 2>/dev/null \
+        && chmod 644 "$tmp" && mv -f -- "$tmp" "$LAST_INSTALL_FILE"; then
+        :
+    else
+        rm -f -- "$tmp"
+        log "WARNING: could not record the outcome in ${LAST_INSTALL_FILE}."
+    fi
+    INSTALL_RECORD=""
+}
+
 # Serializes runs. A run that waited while --rollback disabled this script
 # (Firewalla can queue several) must not re-install everything afterwards.
 acquire_lock() {
     local mode="$1"
     exec 9>"$LOCK_FILE"
     if ! flock -n 9; then
+        [ "$LOCK_WAIT_SECONDS" -gt 0 ] \
+            || die "Another run of ${SCRIPT_NAME} is active; not waiting (--lock-wait 0). Try again later."
         log "Another run of ${SCRIPT_NAME} is active; waiting up to ${LOCK_WAIT_SECONDS}s..."
         flock -w "$LOCK_WAIT_SECONDS" 9 \
             || die "Another run of ${SCRIPT_NAME} is still active after ${LOCK_WAIT_SECONDS}s; giving up."
@@ -2631,14 +2690,29 @@ mode_status() {
     printf '"package":{"installed":%s,"version":%s},' "$installed" "$(json_str "$(installed_version)")"
     printf '"daemon":{"kind":"ntpd-rs","unit":%s,"active":%s,"enabled":%s,"age_s":%s,"config":%s},' \
         "$(json_str "$svc")" "$active" "$enabled" "$age" "$(json_str "$NTPD_CONFIG")"
-    printf '"env":{"path":%s,"exists":%s,"sha256":%s,"mtime":%s,"valid":%s,%s,"config":%s},' \
-        "$(json_str "$env_path")" "$exists" "$([ -n "$env_sha" ] && json_str "$env_sha" || printf null)" \
+    printf '"env":{"path":%s,"legacy":%s,"exists":%s,"sha256":%s,"mtime":%s,"valid":%s,%s,"config":%s},' \
+        "$(json_str "$env_path")" "$([ "$env_path" = "$LEGACY_ENV_FILE" ] && echo true || echo false)" \
+        "$exists" "$([ -n "$env_sha" ] && json_str "$env_sha" || printf null)" \
         "$env_mtime" "$valid" "$(check_messages_json)" "${cfg:-null}"
     printf '"applied":{"env_sha256":%s,"pending":%s},' \
         "$([ -n "$applied" ] && json_str "$applied" || printf null)" "$pending"
     printf '"intercept":{"v4":%s,"v6":%s},' "$(chain_state_json "$IPTABLES")" "$(chain_state_json "$IP6TABLES")"
-    printf '"hosts_block":%s,"competing_active":%s}\n' \
-        "$(json_bool grep -qxF -- "$HOSTS_BEGIN" "$HOSTS_FILE")" "$(json_strs "${competing[@]}")"
+    printf '"hosts_block":%s,"competing_active":%s,"features":%s,"last_install":%s}\n' \
+        "$(json_bool grep -qxF -- "$HOSTS_BEGIN" "$HOSTS_FILE")" "$(json_strs "${competing[@]}")" \
+        "$(json_strs "${SCRIPT_FEATURES[@]}")" "$(last_install_json)"
+}
+
+# The saved outcome of the last --install-env as one JSON object, or null. Its
+# content was written by this script, but it is checked before it is passed on.
+last_install_json() {
+    local doc
+    [ -f "$LAST_INSTALL_FILE" ] || { printf null; return 0; }
+    doc="$(head -c 4096 -- "$LAST_INSTALL_FILE" | tr -d '\n')"
+    if [[ "$doc" =~ ^\{\"api\":[0-9]+,.*\}$ ]] && [[ "$doc" != *$'\r'* ]]; then
+        printf '%s' "$doc"
+    else
+        printf null
+    fi
 }
 
 # Validates $1, replaces the live env file with it if the live file still has
@@ -2647,6 +2721,12 @@ mode_status() {
 # (the new file then stays installed and --status reports it as not applied).
 mode_install_env() {
     local src="$1" expect="$2" apply="$3" cand current backup="" changed=true mode line
+    local started
+    started="$(date +%s)"
+    # Recorded by cleanup however this run ends (refused, installed, apply failed).
+    INSTALL_RECORD="$(printf '"started":%s,"pid":%s,"src":%s,"expect":%s,"apply":%s,"installed":false,"changed":false,"backup":null' \
+        "$started" "$$" "$(json_str "$src")" "$(json_str "$expect")" \
+        "$([ "$apply" -eq 1 ] && echo true || echo false)")"
     init_check_log
     stage_candidate "$src" || die "Cannot use ${src}: ${CAND_ERR}."
     cand="$CANDIDATE"
@@ -2685,8 +2765,11 @@ mode_install_env() {
         write_if_changed "$ENV_FILE" "$cand" "$mode" || die "Could not write ${ENV_FILE}; it was left unchanged."
         log "Installed ${ENV_FILE}${backup:+ (backup: ${backup})}."
     fi
+    local j_backup
+    j_backup="$([ -n "$backup" ] && json_str "$backup" || printf null)"
+    INSTALL_RECORD="${INSTALL_RECORD%%,\"installed\":false*},\"installed\":true,\"changed\":${changed},\"backup\":${j_backup}"
     printf '{"api":%s,"installed":true,"changed":%s,"backup":%s}\n' \
-        "$SCRIPT_API" "$changed" "$([ -n "$backup" ] && json_str "$backup" || printf null)"
+        "$SCRIPT_API" "$changed" "$j_backup" 2>/dev/null || true
     if [ "$apply" -eq 1 ]; then
         mode_update_config
     fi
@@ -2694,6 +2777,7 @@ mode_install_env() {
 
 main() {
     local mode="enforce" cli_url="" fix=0 arg json=0 apply=0 env_arg="" install_arg="" expect=""
+    local lock_wait=""
     set_mode() {
         [ "$mode" = "enforce" ] || die "Only one of --update-config, --verify-sources, --rollback, --status, --validate and --install-env may be given."
         mode="$1"
@@ -2727,6 +2811,11 @@ main() {
                 ;;
             --apply)          apply=1 ;;
             --json)           json=1 ;;
+            --lock-wait)
+                [ "$#" -gt 0 ] || die "--lock-wait needs a number of seconds."
+                lock_wait="$1"
+                shift
+                ;;
             -*)              usage >&2; die "Unknown option: $arg" ;;
             *)
                 [ -z "$cli_url" ] || die "Only one package URL may be given."
@@ -2758,7 +2847,18 @@ main() {
     if [ "$mode" = "install-env" ] && [[ ! "$expect" =~ ^([0-9a-f]{64}|none)$ ]]; then
         die "--install-env needs --expect-sha with the current file's sha256 (64 lower-case hex digits) or none."
     fi
+    if [ -n "$lock_wait" ]; then
+        [[ "$lock_wait" =~ ^[0-9]{1,4}$ ]] && [ "$lock_wait" -le 3600 ] \
+            || die "--lock-wait needs whole seconds from 0 to 3600."
+        case "$mode" in
+            status|validate|verify) die "--lock-wait is only valid with modes that take the lock." ;;
+        esac
+        LOCK_WAIT_SECONDS="$((10#$lock_wait))"
+    fi
 
+    # Runs started without a terminal (cron-like hooks, tools over SSH) must not
+    # die half way because their reader went away.
+    protect_output
     trap cleanup EXIT
     trap 'exit 129' HUP
     trap 'exit 130' INT
