@@ -1,0 +1,52 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: shellcheck --severity=style ./*.sh tests/*.sh
+      - name: The env file shipped in the repo parses
+        run: bash -n ntpd-rs.env
+
+  # 22.04 is Firewalla's base. Containers, because the tests change the nat table.
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ["22.04", "24.04"]
+    container:
+      image: ubuntu:${{ matrix.ubuntu }}
+      options: --privileged   # iptables tests; the container has its own network namespace
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install what a Firewalla has
+        run: >-
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends
+          iptables iproute2 jq openssl dnsutils procps
+      - name: Run tests
+        run: |
+          set -o pipefail
+          bash tests/run-tests.sh | tee /tmp/out
+          # The intercept tests skip themselves when iptables is unusable; here that is a failure.
+          grep -q ', 0 skipped$' /tmp/out
+        shell: bash

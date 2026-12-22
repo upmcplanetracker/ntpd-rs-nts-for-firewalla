@@ -25,11 +25,13 @@ Run on the Firewalla:
 ```bash
 sudo mkdir -p /home/pi/.firewalla/config/post_main.d
 cd /home/pi/.firewalla/config/post_main.d
-sudo wget https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/install_and_enforce_ntpd-rs.sh
-sudo chmod +x ./install_and_enforce_ntpd-rs.sh
+# To a temp name first: a download cut short must not replace the script that runs at boot.
+sudo wget -O nts.new https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/install_and_enforce_ntpd-rs.sh \
+  && sudo chmod +x nts.new && sudo mv nts.new install_and_enforce_ntpd-rs.sh
 
-sudo wget -O /home/pi/.firewalla/config/ntpd-rs.env https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env
-sudo chmod 644 /home/pi/.firewalla/config/ntpd-rs.env
+# Only if there is none yet: this keeps your own server list when you update.
+[ -e ../ntpd-rs.env ] || { sudo wget -O ../ntpd-rs.env.new https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env \
+  && sudo chmod 644 ../ntpd-rs.env.new && sudo mv ../ntpd-rs.env.new ../ntpd-rs.env; }
 
 sudo ./install_and_enforce_ntpd-rs.sh
 ```

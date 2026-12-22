@@ -1166,6 +1166,107 @@ t_standalone() (
     check_eq "default lock wait unchanged" 900 "$LOCK_WAIT_SECONDS"
 )
 
+# ─────────────────── SECOND BOUNDARY AUDIT (Dec 22 2026) ──────────────────────
+t_env_changed_while_loading() (
+    # An edit saved while an apply runs must not be recorded as applied.
+    setup
+    ensure_work_dir
+    write_env '  "a.example.org:1.1.1.1"'
+    local loaded
+    loaded="$(sha256sum "$ENV_FILE" | cut -d' ' -f1)"
+    load_env 2>/dev/null
+    write_env '  "b.example.org:2.2.2.2"'
+    record_applied_env 2>/dev/null
+    check_eq "the hash recorded is of the file that was loaded" "$loaded" "$(cat "$APPLIED_ENV_FILE")"
+
+    # Saved between being read and being hashed: refuse rather than guess.
+    write_env '  "a.example.org:1.1.1.1"'
+    eval "orig_$(declare -f read_env_file)"
+    read_env_file() { orig_read_env_file "$@"; printf '# edited\n' >> "$1"; }
+    check_fails "file changed while it was being read is an error" load_env
+)
+
+t_env_backup_integrity() (
+    setup
+    local i
+    write_env '  "time.cloudflare.com:162.159.200.1"'
+    ENV_BACKUP_KEEP=3
+    for i in 1 2 3; do printf 'old\n' > "${ENV_FILE}.bak-2099010${i}-000000"; done
+    backup_env_file 2>/dev/null
+    check "clock behind every existing backup: the new backup is kept" cmp -s "$ENV_FILE" "${ENV_BACKUP:-/nonexistent}"
+    check_eq "and the cap still holds" 3 "$(find "$CONFIG_HOME" -name 'ntpd-rs.env.bak-2*' | wc -l)"
+
+    # Disk full half way through the copy.
+    rm -f "${ENV_FILE}".bak-*
+    cp() { head -c 10 "$ENV_FILE" > "${@: -1}"; return 1; }
+    check_fails "failed backup is reported" backup_env_file
+    unset -f cp
+    check_eq "failed backup leaves no truncated file to restore from" "" "$(find "$CONFIG_HOME" -name 'ntpd-rs.env.bak-*')"
+)
+
+t_leftovers() (
+    # Files of runs that were killed (power loss, OOM) are removed by the next run.
+    setup
+    DEB_BASE="${T}/log"
+    mkdir -p "${DEB_BASE}/ntpd-rs-installer.AbC123" "${DEB_BASE}/ntpd-rs-installer.keepme-please"
+    : > "${DEB_BASE}/ntpd-rs-installer.AbC123/ntpd-rs.deb"
+    : > "${CONFIG_HOME}/.ntpd-rs.env.AbC123"
+    : > "${CONFIG_HOME}/.ntpd-rs-installed-url.AbC123"
+    : > "${CONFIG_HOME}/.other.AbC123"
+    : > "${CONFIG_HOME}/.ntstop-stage.abc123"
+    remove_leftovers 2>/dev/null
+    check "download directory of a killed run removed" [ ! -e "${DEB_BASE}/ntpd-rs-installer.AbC123" ]
+    check "temp env file of a killed run removed" [ ! -e "${CONFIG_HOME}/.ntpd-rs.env.AbC123" ]
+    check "temp install record of a killed run removed" [ ! -e "${CONFIG_HOME}/.ntpd-rs-installed-url.AbC123" ]
+    check "other names left alone" [ -e "${CONFIG_HOME}/.other.AbC123" ]
+    check "another tool's stage file left alone" [ -e "${CONFIG_HOME}/.ntstop-stage.abc123" ]
+    check "directory with another name shape left alone" [ -d "${DEB_BASE}/ntpd-rs-installer.keepme-please" ]
+)
+
+t_install_record_refused() (
+    # A save that gives up on the lock must replace the record of the save before it: a tool that
+    # lost its connection would otherwise read "succeeded" for a file that was never installed.
+    setup
+    write_env '  "a.example.org:1.1.1.1"'
+    cp "$ENV_FILE" "${T}/cand"
+    printf '{"api":1,"started":1,"pid":1,"src":"old","rc":0}\n' > "$LAST_INSTALL_FILE"
+    exec 8>"$LOCK_FILE"
+    flock 8
+    ( trap cleanup EXIT
+      LOCK_WAIT_SECONDS=0
+      begin_install_record "${T}/cand" none 0
+      acquire_lock install-env ) 2>/dev/null 8>&-
+    check "refused for the lock: recorded" jqq '.rc != 0 and .installed == false and .src != "old"' "$LAST_INSTALL_FILE"
+    check "main records before it waits for the lock" \
+        eval '[ "$(declare -f main | grep -n "begin_install_record" | head -n1 | cut -d: -f1)" -lt "$(declare -f main | grep -n "acquire_lock" | head -n1 | cut -d: -f1)" ]'
+)
+
+t_static_ula_interrupted() (
+    # Killed between adding the address and recording it: --rollback must still know about it.
+    setup
+    ensure_work_dir
+    LAN_IFACES=(br0)
+    NTPD_RS_IPV6_ULA_PREFIX="fd12:3456:789a"
+    IP=fake_ip
+    fake_ip() { case "$*" in *"addr replace"*) cp "$STATIC_ULA_FILE" "${T}/at-add" 2>/dev/null; return 0 ;; esac; }
+    sync_static_ula 2>/dev/null
+    check "address is on record before it is added" grep -qx 'br0 fd12:3456:789a:1::123' "${T}/at-add"
+)
+
+t_fix_keeps_everything_else() (
+    # --fix compares servers and pools; the rest of the file must be complete too.
+    setup
+    write_env '  "a.example.org:1.1.1.1"
+  "b.example.org:2.2.2.2"'
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=(\n  "aa:bb:cc:dd:ee:ff"\n)\n' >> "$ENV_FILE"
+    local before
+    before="$(cat "$ENV_FILE")"
+    awk() { command awk "$@" | grep -v 'aa:bb' ; }     # output cut short without an error
+    ( run_fix "disable|a.example.org|1.1.1.1|no response" ) >/dev/null 2>&1
+    unset -f awk
+    check_eq "an edit that lost lines is not installed" "$before" "$(cat "$ENV_FILE")"
+)
+
 # ─────────────────── MAIN ──────────────────────
 if [ "${EUID}" -ne 0 ]; then
     echo "Run as root (sudo $0)." >&2
@@ -1175,7 +1276,9 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone t_iptables; do
+         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
+         t_env_changed_while_loading t_env_backup_integrity t_leftovers t_install_record_refused \
+         t_static_ula_interrupted t_fix_keeps_everything_else t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
