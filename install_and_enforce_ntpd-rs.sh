@@ -184,6 +184,7 @@ declare -A STATIC_ULA     # iface -> fixed IPv6 address added by this script
 # 1 once a run may change the intercept or the daemon: a failed exit then
 # removes the intercept if ntpd-rs isn't running (see cleanup).
 FAIL_OPEN=0
+LOADED_ENV_SHA=""         # sha256 of the env file load_env took the settings from
 DNS_OK=1                  # 0: NTPD_RS_VERIFY_RESOLVER does not answer
 
 # ─────────────────── LOGGING / CLEANUP ──────────────────────
@@ -631,7 +632,17 @@ load_env() {
         die "$ENV_FILE has Windows (CRLF) line endings. Fix with: sudo sed -i 's/\\r\$//' $ENV_FILE"
     fi
 
-    import_env_file "$ENV_FILE"
+    # The settings must come from one version of the file: an editor may save it
+    # while it is being read. The hash is what record_applied_env records later.
+    local try after
+    for try in 1 2 3; do
+        LOADED_ENV_SHA="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
+        import_env_file "$ENV_FILE"
+        after="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
+        [ "$after" != "$LOADED_ENV_SHA" ] || break
+        [ "$try" -lt 3 ] || die "$ENV_FILE keeps changing while it is being read. Try again once it is saved."
+        sleep 1
+    done
 
     # Both lists are optional on their own, but together need at least one source.
     ensure_array_var NTPD_RS_NTS_SERVERS
@@ -762,7 +773,11 @@ sync_static_ula() {
             [ "$want" -eq 1 ] || $IP -6 addr del "${addr}/128" dev "$iface" 2>/dev/null || true
         done < "$STATIC_ULA_FILE"
     fi
-    # 3. Add (or keep) the wanted ones.
+    # 3. Add (or keep) the wanted ones. Recorded first: a run killed right after
+    #    the add would leave an address --rollback knows nothing about.
+    if [ "${#desired[@]}" -gt 0 ]; then
+        save_static_ula "${desired[@]}"
+    fi
     for line in "${desired[@]}"; do
         iface="${line%% *}"
         addr="${line#* }"
@@ -777,10 +792,15 @@ sync_static_ula() {
         rm -f -- "$STATIC_ULA_FILE"
         return 0
     fi
+    save_static_ula "${keep[@]}"
+}
+
+# Records "iface address" lines in STATIC_ULA_FILE. Best effort.
+save_static_ula() {
     ensure_work_dir
-    printf '%s\n' "${keep[@]}" > "${WORK_DIR}/static-ula"
+    printf '%s\n' "$@" > "${WORK_DIR}/static-ula"
     write_if_changed "$STATIC_ULA_FILE" "${WORK_DIR}/static-ula" 644 \
-        || log "WARNING: could not write ${STATIC_ULA_FILE}; --rollback will not know to remove ${keep[*]}."
+        || log "WARNING: could not write ${STATIC_ULA_FILE}; --rollback will not know to remove $*."
 }
 
 # Prints ULA prefix $1 (already validated) the way `ip` prints addresses:
@@ -2107,31 +2127,46 @@ BEGIN {
 
 # Copies ENV_FILE to ${ENV_FILE}.bak-YYYYMMDD-HHMMSS (-PID if that exists),
 # then prunes old backups. Sets ENV_BACKUP to the new path; returns 1 (and
-# leaves ENV_BACKUP empty) if the copy fails.
+# leaves ENV_BACKUP empty) if the copy fails. The copy only gets its backup
+# name once it is complete, so a truncated one can never be restored.
 backup_env_file() {
-    ENV_BACKUP="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
-    [ ! -e "$ENV_BACKUP" ] || ENV_BACKUP="${ENV_BACKUP}-$$"
-    if ! cp -p -- "$ENV_FILE" "$ENV_BACKUP"; then
-        ENV_BACKUP=""
+    local tmp dest
+    ENV_BACKUP=""
+    dest="${ENV_FILE}.bak-$(date +%Y%m%d-%H%M%S)"
+    [ ! -e "$dest" ] || dest="${dest}-$$"
+    tmp="$(mktemp "$(dirname -- "$ENV_FILE")/.$(basename -- "$ENV_FILE").XXXXXX")" || return 1
+    TMP_FILES+=("$tmp")
+    if ! cp -p -- "$ENV_FILE" "$tmp" || ! cmp -s -- "$ENV_FILE" "$tmp"; then
+        rm -f -- "$tmp"
         return 1
     fi
-    prune_env_backups || true
+    sync -- "$tmp" 2>/dev/null || true
+    if ! mv -fT -- "$tmp" "$dest"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    ENV_BACKUP="$dest"
+    prune_env_backups "$dest" || true
 }
 
 # Deletes all but the newest ENV_BACKUP_KEEP backups of ENV_FILE. Only regular
 # files whose name is exactly the backup pattern are touched. The stamp in the
 # name orders them (cp -p keeps the old content's mtime, so mtime can't).
+# $1 (optional): the backup just made. It always stays: with the clock behind
+# (a boot before the first sync) its stamp can be the oldest of all.
 prune_env_backups() {
-    local dir base re f n
+    local dir base re f n fresh="${1:-}" limit="$ENV_BACKUP_KEEP"
     local -a backups=()
     dir="$(dirname -- "$ENV_FILE")"
     base="$(basename -- "$ENV_FILE")"
     [ -d "$dir" ] || return 0
+    [ -z "$fresh" ] || limit=$((limit - 1))
     re="^${base//./\\.}\\.bak-[0-9]{8}-[0-9]{6}(-[0-9]+)?\$"
     while IFS= read -r -d '' f; do
+        [ "$f" != "$fresh" ] || continue
         [[ "${f##*/}" =~ $re ]] && backups+=("$f")
     done < <(find "$dir" -maxdepth 1 -type f -name "${base}.bak-*" -print0 | sort -z)
-    n=$(( ${#backups[@]} - ENV_BACKUP_KEEP ))
+    n=$(( ${#backups[@]} - limit ))
     [ "$n" -gt 0 ] || return 0
     rm -f -- "${backups[@]:0:n}" || return 1
     log "Removed ${n} old backup(s) of ${ENV_FILE}; kept the newest ${ENV_BACKUP_KEEP}."
@@ -2198,6 +2233,12 @@ apply_source_fixes() {
     )"
     if ! got="$(env_file_entries "$tmp")" || [ "$got" != "$want" ]; then
         die "Editing ${ENV_FILE} did not produce the expected server list (unusual layout?); it was NOT changed. Apply the changes listed above by hand."
+    fi
+
+    # The lists are right; the rest (exemptions, settings) must be complete too.
+    # An edit never adds or removes a line.
+    if [ "$(grep -c '' "$tmp")" != "$(grep -c '' "$ENV_FILE")" ]; then
+        die "Editing ${ENV_FILE} lost or added lines; it was NOT changed. Apply the changes listed above by hand."
     fi
 
     backup_env_file || die "Cannot back up ${ENV_FILE}; it was not changed."
@@ -2287,13 +2328,24 @@ apply_and_enforce() {
 }
 
 # Remembers which env file this apply used (see APPLIED_ENV_FILE). Best effort.
+# Not the hash of the file as it is now: an edit saved during the apply would
+# be reported as applied although nothing has used it yet.
 record_applied_env() {
-    local sha
+    local sha="$LOADED_ENV_SHA"
     ensure_work_dir
-    sha="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
+    [ -n "$sha" ] || sha="$(sha256sum -- "$ENV_FILE" | cut -d' ' -f1)"
     printf '%s\n' "$sha" > "${WORK_DIR}/applied-env.sha256"
     write_if_changed "$APPLIED_ENV_FILE" "${WORK_DIR}/applied-env.sha256" 644 \
         || log "WARNING: could not record which env file was applied (${APPLIED_ENV_FILE})."
+}
+
+# Starts the record of an --install-env run; cleanup writes it however the run
+# ends (refused, lock not free, installed, apply failed).
+begin_install_record() {
+    local src="$1" expect="$2" apply="$3"
+    INSTALL_RECORD="$(printf '"started":%s,"pid":%s,"src":%s,"expect":%s,"apply":%s,"installed":false,"changed":false,"backup":null' \
+        "$(date +%s)" "$$" "$(json_str "$src")" "$(json_str "$expect")" \
+        "$([ "$apply" -eq 1 ] && echo true || echo false)")"
 }
 
 # Writes LAST_INSTALL_FILE from INSTALL_RECORD (the fields known so far, a
@@ -2332,6 +2384,21 @@ acquire_lock() {
         log "${SCRIPT_PATH} was disabled or removed (e.g. by --rollback) while this run waited; exiting without changes."
         exit 0
     fi
+}
+
+# Removes what killed runs (power loss, OOM) left on persistent storage: the
+# download directory with its .deb under DEB_BASE (Firewalla's /log is small)
+# and half-written temp files next to our files in CONFIG_HOME. Call with the
+# lock held: only its holder creates these.
+remove_leftovers() {
+    local f re
+    while IFS= read -r -d '' f; do
+        log "Removing ${f}, left by an interrupted run."
+        rm -rf -- "$f" || true
+    done < <(find "$DEB_BASE" -maxdepth 1 -type d -regextype posix-extended \
+                 -regex '.*/ntpd-rs-installer\.[A-Za-z0-9]{6}' -print0 2>/dev/null)
+    re='.*/\.(ntpd-rs\.env|ntpd-rs-installed-url|ntpd-rs-ipv6-ula-prefix)\.[A-Za-z0-9]{6}'
+    find "$CONFIG_HOME" -maxdepth 1 -type f -regextype posix-extended -regex "$re" -delete 2>/dev/null || true
 }
 
 # The slow, read-only parts of interactive runs (server checks, waiting for
@@ -2757,12 +2824,7 @@ last_install_json() {
 # (the new file then stays installed and --status reports it as not applied).
 mode_install_env() {
     local src="$1" expect="$2" apply="$3" cand current backup="" changed=true mode line
-    local started
-    started="$(date +%s)"
-    # Recorded by cleanup however this run ends (refused, installed, apply failed).
-    INSTALL_RECORD="$(printf '"started":%s,"pid":%s,"src":%s,"expect":%s,"apply":%s,"installed":false,"changed":false,"backup":null' \
-        "$started" "$$" "$(json_str "$src")" "$(json_str "$expect")" \
-        "$([ "$apply" -eq 1 ] && echo true || echo false)")"
+    [ -n "$INSTALL_RECORD" ] || begin_install_record "$src" "$expect" "$apply"
     init_check_log
     stage_candidate "$src" || die "Cannot use ${src}: ${CAND_ERR}."
     cand="$CANDIDATE"
@@ -2908,7 +2970,8 @@ main() {
 
     # Rotate under the lock: two runs rotating at once would replace .1 with
     # an almost empty log and lose the older history.
-    [ "$mode" = "verify" ] || acquire_lock "$mode"
+    [ "$mode" != "install-env" ] || begin_install_record "$install_arg" "$expect" "$apply"
+    [ "$mode" = "verify" ] || { acquire_lock "$mode"; remove_leftovers; }
     rotate_log
     log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
     case "$mode" in

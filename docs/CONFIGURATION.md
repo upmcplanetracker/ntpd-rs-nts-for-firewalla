@@ -46,11 +46,13 @@ Place the script in Firewalla's `post_main.d` hook directory. This is the native
 
     sudo mkdir -p /home/pi/.firewalla/config/post_main.d
     cd /home/pi/.firewalla/config/post_main.d
-    sudo wget https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/install_and_enforce_ntpd-rs.sh
-    sudo chmod +x ./install_and_enforce_ntpd-rs.sh
+    # To a temp name first: a download cut short must not replace the script that runs at boot.
+    sudo wget -O nts.new https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/install_and_enforce_ntpd-rs.sh \
+      && sudo chmod +x nts.new && sudo mv nts.new install_and_enforce_ntpd-rs.sh
 
-    sudo wget -O /home/pi/.firewalla/config/ntpd-rs.env https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env
-    sudo chmod 644 /home/pi/.firewalla/config/ntpd-rs.env
+    # Only if there is none yet: this keeps your own server list when you update.
+    [ -e ../ntpd-rs.env ] || { sudo wget -O ../ntpd-rs.env.new https://raw.githubusercontent.com/upmcplanetracker/ntpd-rs-nts-for-firewalla/main/ntpd-rs.env \
+      && sudo chmod 644 ../ntpd-rs.env.new && sudo mv ../ntpd-rs.env.new ../ntpd-rs.env; }
 
     sudo ./install_and_enforce_ntpd-rs.sh
 
@@ -465,6 +467,9 @@ Firewalla runs the script at boot and whenever its services restart, so a run ca
 *   Before it changes a file ntpd-rs reads, it records that a restart is pending (`/var/lib/ntpd-rs/restart_pending`). If the run dies before restarting ntpd-rs, the next run sees the marker and restarts it, instead of finding the files "unchanged" and leaving ntpd-rs on the old configuration. The same goes for a systemd override that was written but never reloaded.
 *   If ntpd-rs won't start on a new configuration, the previous `ntp.toml` is put back. When the run has no copy of its own (an earlier run wrote the file and died before the restart), the last configuration ntpd-rs started on is used (`/var/lib/ntpd-rs/ntp.toml.last-good`).
 *   The intercept chain is replaced in one `iptables-restore --noflush` transaction, so it is never half-built. All `iptables` calls wait (up to 30 s) for the firewall lock that Firewalla holds while it rebuilds its own rules, instead of failing straight away.
+*   Env file backups get their name only once the copy is complete, and the backup just made is never the one rotation deletes, even if the clock is still behind at boot.
+*   The env file must not change while it is being read (the script retries, then stops), and the hash recorded as "applied" is that of the version it read. An edit you save during an apply shows up as pending in `--status`.
+*   What a killed run left behind (the download directory in `/log`, temp files in `~/.firewalla/config`) is removed by the next run.
 *   `ntp-ctl` calls and downloads have time limits, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever.
 *   The installer log (`/log/ntpd-rs-installer.log`) is moved to `ntpd-rs-installer.log.1` once it passes 1 MB, so it can't fill Firewalla's `/log` partition. Log times include the UTC offset, since ntpd-rs may step the clock during a run.
 
@@ -553,7 +558,7 @@ For tools that manage the box over SSH, such as [firewalla-nts-top](https://gith
 
 `--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
 
-`--install-env` writes its outcome to `/var/lib/ntpd-rs/last-install.json` however it ends -- refused, installed, or installed with a failed apply -- with `installed`, `changed`, `backup`, `apply`, `rc` and the live file's `env_sha256`. A tool that lost its connection can read it back through `--status`.
+`--install-env` writes its outcome to `/var/lib/ntpd-rs/last-install.json` however it ends -- refused (also when it gave up waiting for another run), installed, or installed with a failed apply -- with `installed`, `changed`, `backup`, `apply`, `rc` and the live file's `env_sha256`. A tool that lost its connection can read it back through `--status`.
 
 Runs started without a terminal (Firewalla's boot hook, a tool over SSH) keep going when whoever reads their output goes away; before, a dropped SSH session could stop a run between installing the env file and applying it. On a terminal, a hang-up still ends the run.
 
@@ -627,6 +632,8 @@ Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` (and the `--fix` bac
 `tests/run-tests.sh` checks the parts of the script that touch files, packages and firewall rules -- `/etc/hosts` handling, safe writes, `--fix` edits, restart tracking, package checks, rollback hooks and the intercept chain -- against a scratch directory and stub commands. It needs root and changes the `nat` table, so run it in a throwaway container or VM, **not on the Firewalla**:
 
     sudo tests/run-tests.sh
+
+GitHub Actions runs `shellcheck` and these tests on Ubuntu 22.04 (Firewalla's base) and 24.04 for every pull request.
 
 The `iptables` tests are skipped where the `nat` table isn't available.
 
