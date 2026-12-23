@@ -204,7 +204,7 @@ Each server is reported as:
 
 Unpinned `hostname` entries are tested on the addresses DNS currently returns: `OK` if any of them passes, otherwise `DEAD`.
 
-Network hiccups are not mistaken for dead servers: a key exchange that gets no answer at all is tried a second time, and if `NTPD_RS_VERIFY_RESOLVER` doesn't answer (or a single lookup times out), names aren't judged -- unpinned servers and pools are reported as `SKIP` instead of `DEAD`, and a pinned server is never reported as "name does not resolve" on the strength of a lookup that got no reply.
+Network hiccups are not mistaken for dead servers: a key exchange that gets no answer at all is tried a second time, and if `NTPD_RS_VERIFY_RESOLVER` doesn't answer (or a single lookup times out or comes back as `SERVFAIL` or `REFUSED`), names aren't judged -- unpinned servers and pools are reported as `SKIP` instead of `DEAD`, and a pinned server is never reported as "name does not resolve" on the strength of a lookup that got no usable reply. A certificate that is expired or not valid yet only counts against a server while ntpd-rs reports a synchronized clock; otherwise the Firewalla's own clock may be what is wrong, and the server is a `SKIP`. `--fix` never changes a skipped entry.
 
 For each pool the script:
 
@@ -470,7 +470,8 @@ Firewalla runs the script at boot and whenever its services restart, so a run ca
 *   Env file backups get their name only once the copy is complete, and the backup just made is never the one rotation deletes, even if the clock is still behind at boot.
 *   The env file must not change while it is being read (the script retries, then stops), and the hash recorded as "applied" is that of the version it read. An edit you save during an apply shows up as pending in `--status`.
 *   What a killed run left behind (the download directory in `/log`, temp files in `~/.firewalla/config`) is removed by the next run.
-*   `ntp-ctl` calls and downloads have time limits, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever.
+*   `ntp-ctl` calls and downloads have time limits, and those limits include retries, so a hung daemon or a stalled download can't keep a run (and the runs queued behind it) waiting forever.
+*   If no LAN interface has an IPv4 address yet (a boot where the network is still coming up), the script waits for up to a minute instead of giving up until the next run.
 *   The installer log (`/log/ntpd-rs-installer.log`) is moved to `ntpd-rs-installer.log.1` once it passes 1 MB, so it can't fill Firewalla's `/log` partition. Log times include the UTC offset, since ntpd-rs may step the clock during a run.
 
 ### Package Changes (`apt-get.sh`)
@@ -521,7 +522,7 @@ The script adds `<prefix>:1::123/128`, `<prefix>:2::123/128`, ... (in the order 
 
 ### Why 6 Servers?
 
-The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **six** servers that were consistently reachable and delivered correct time (as of December 2026; `time.web-clock.ca` was dropped because its port 4460 no longer speaks NTS-KE). We included all six in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/home/pi/.firewalla/config/ntpd-rs.env` and running `--update-config`. The chosen servers are:
+The NTP community often recommends at least **four to five** NTS servers for robust time keeping. However, many public NTS servers are run by individuals or small groups and can be less reliable than traditional NTP servers. After testing, we found **six** servers that were consistently reachable and delivered correct time (as of December 2026; `time.web-clock.ca` was dropped because its port 4460 no longer speaks NTS-KE). We included all six in the default configuration, but you are free to trim the list to five (or even fewer) by editing `/home/pi/.firewalla/config/ntpd-rs.env` and running `--update-config`. Keep at least **four**: ntpd-rs only sets the clock while three sources agree, so with exactly three, one that is down stops synchronization. With fewer than three configured (a pool counts as its count) the script lowers that requirement (`minimum-agreeing-sources`) to the number you have and prints a warning, because ntpd-rs would otherwise refuse the configuration; a single server with the wrong time is then believed. The chosen servers are:
 
 *   **Cloudflare** -- Global anycast, highly reliable.
 *   **TimeNL** -- Run by SIDN Labs (the operator of the `.nl` domain), stable European time.

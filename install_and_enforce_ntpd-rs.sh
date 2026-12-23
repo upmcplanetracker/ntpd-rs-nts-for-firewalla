@@ -112,7 +112,10 @@ IP="/sbin/ip"
 IPT_WAIT_SECONDS=30
 # How long a run waits for another run to finish before giving up.
 LOCK_WAIT_SECONDS=900
-# Upper bound for one package download, so a stalled transfer can't hang a run.
+# How long to wait for a LAN interface to get its IPv4 address (post_main.d can
+# run while Firewalla is still bringing the network up).
+LAN_WAIT_SECONDS=60
+# Upper bound for one package download (retries included), so a stalled transfer can't hang a run.
 DOWNLOAD_MAX_TIME=300
 # Upper bound for one ntp-ctl call (a hung daemon must not hang the script).
 NTP_CTL_TIMEOUT=15
@@ -137,6 +140,9 @@ EXIT_SOURCES_NEED_FIX=3
 # --verify-sources test-connects to per pool.
 DEFAULT_POOL_COUNT=4
 MAX_POOL_COUNT=16
+# ntpd-rs only adjusts the clock once this many sources agree (its default for
+# minimum-agreeing-sources). `ntp-ctl validate` refuses a config with fewer.
+MIN_AGREEING_SOURCES=3
 POOL_PROBE_LIMIT=4
 # Hostname as accepted in NTPD_RS_NTS_SERVERS / NTPD_RS_NTS_POOLS. These values
 # are written into ntp.toml and /etc/hosts, so they are kept strictly shaped.
@@ -558,6 +564,16 @@ parse_exempt_entry() {
     [[ "$entry" != */ ]] || return 1
 }
 
+# Number of time sources the env file configures (a pool counts as its count).
+source_count() {
+    local entry n="${#NTPD_RS_NTS_SERVERS[@]}"
+    for entry in "${NTPD_RS_NTS_POOLS[@]}"; do
+        parse_pool_entry "$entry"
+        n=$((n + POOL_COUNT))
+    done
+    echo "$n"
+}
+
 # Human summary of what the env file configures, e.g. "6 NTS servers and 1 NTS pool".
 sources_summary() {
     local s="${#NTPD_RS_NTS_SERVERS[@]}" p="${#NTPD_RS_NTS_POOLS[@]}" out=""
@@ -658,17 +674,23 @@ load_env() {
             || die "Malformed NTPD_RS_NTS_SERVERS entry '$entry' (expected hostname:ip or hostname, with a valid IPv4/IPv6 address)."
         # Two entries for one name would pin conflicting addresses and count
         # the same server twice.
-        [ -z "${seen_hosts[$SERVER_HOST]:-}" ] \
+        [ -z "${seen_hosts[${SERVER_HOST,,}]:-}" ] \
             || die "NTPD_RS_NTS_SERVERS lists ${SERVER_HOST} more than once; keep one entry."
-        seen_hosts[$SERVER_HOST]=1
+        seen_hosts[${SERVER_HOST,,}]=1
     done
     for entry in "${NTPD_RS_NTS_POOLS[@]}"; do
         parse_pool_entry "$entry" \
             || die "Malformed NTPD_RS_NTS_POOLS entry '$entry' (expected address[:count[:srv|nosrv]], count 1-${MAX_POOL_COUNT})."
-        [ -z "${seen_pools[${POOL_ADDR%.}]:-}" ] \
+        entry="${POOL_ADDR%.}"
+        [ -z "${seen_pools[${entry,,}]:-}" ] \
             || die "NTPD_RS_NTS_POOLS lists ${POOL_ADDR%.} more than once; keep one entry."
-        seen_pools[${POOL_ADDR%.}]=1
+        seen_pools[${entry,,}]=1
     done
+    local count
+    count="$(source_count)"
+    if [ "$count" -lt "$MIN_AGREEING_SOURCES" ]; then
+        log "WARNING: only ${count} time source(s) configured. ntpd-rs normally needs ${MIN_AGREEING_SOURCES} that agree; it is told to accept ${count}, so nothing protects this box and its LAN clients from a server with the wrong time."
+    fi
 
     # Clients left out of the intercept (optional; unset means none).
     ensure_array_var NTPD_RS_INTERCEPT_EXEMPT
@@ -913,9 +935,9 @@ default_route_ifaces() {
         | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u | tr '\n' ' '
 }
 
-# Populates LAN_IFACES, LAN_V4_ADDRS and LAN_V6_TARGET.
-discover_network() {
-    local wan_ifaces iface addr v6
+# Fills LAN_IFACES with the interfaces to serve: LAN bridges, else plain NICs.
+find_lan_ifaces() {
+    local wan_ifaces iface
     wan_ifaces="$(default_route_ifaces main)"
 
     LAN_IFACES=()
@@ -935,6 +957,20 @@ discover_network() {
             fi
         done
     fi
+}
+
+# Populates LAN_IFACES, LAN_V4_ADDRS and LAN_V6_TARGET.
+discover_network() {
+    local iface addr v6 waited=0
+    # Nothing runs the script again if this fails at boot, so don't give up on
+    # a network that is still coming up.
+    find_lan_ifaces
+    while [ "${#LAN_IFACES[@]}" -eq 0 ] && [ "$waited" -lt "$LAN_WAIT_SECONDS" ]; do
+        [ "$waited" -gt 0 ] || log "No LAN interface has an IPv4 address yet; waiting up to ${LAN_WAIT_SECONDS}s..."
+        sleep 5
+        waited=$((waited + 5))
+        find_lan_ifaces
+    done
     [ "${#LAN_IFACES[@]}" -gt 0 ] || die "No LAN interfaces detected. Cannot configure ntpd-rs."
 
     sync_static_ula
@@ -1132,10 +1168,11 @@ download_file() {
     local url="$1" dest="$2"
     rm -f -- "$dest"
     if command -v curl &>/dev/null; then
-        curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 \
+        # --max-time alone starts over with every retry.
+        timeout --foreground "$DOWNLOAD_MAX_TIME" curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 5 \
             --connect-timeout 15 --max-time "$DOWNLOAD_MAX_TIME" -o "$dest" "$url"
     elif command -v wget &>/dev/null; then
-        timeout "$DOWNLOAD_MAX_TIME" wget -q --https-only --tries=3 --timeout=15 -O "$dest" "$url"
+        timeout --foreground "$DOWNLOAD_MAX_TIME" wget -q --https-only --tries=3 --timeout=15 -O "$dest" "$url"
     else
         log "ERROR: Neither curl nor wget is available."
         return 1
@@ -1329,13 +1366,22 @@ apply_hosts_block() {
 }
 
 render_ntp_config() {
-    local entry addr iface
+    local entry addr iface count
     echo "# ntpd-rs NTS configuration for Firewalla."
     echo "# Generated by ${SCRIPT_NAME} from ${ENV_FILE} -- edit that file, not this one."
     echo ""
     echo "[observability]"
     echo "observation-path = \"${NTPD_RS_OBSERVATION_PATH}\""
     echo ""
+    # Only below the default: `ntp-ctl validate` refuses fewer sources than
+    # that, so an env file that --validate accepted could not be applied, and
+    # after the next reboot (no old ntp.toml) nothing would be set up at all.
+    count="$(source_count)"
+    if [ "$count" -lt "$MIN_AGREEING_SOURCES" ]; then
+        echo "[synchronization]"
+        echo "minimum-agreeing-sources = ${count}"
+        echo ""
+    fi
     for entry in "${NTPD_RS_NTS_SERVERS[@]}"; do
         parse_server_entry "$entry"
         echo "[[source]]"
@@ -1719,9 +1765,11 @@ show_status() {
 
 # ─────────────────── NTS SERVER CHECK ──────────────────────
 PROBE_REASON=""     # set by nts_ke_probe on failure
+PROBE_DATE_FAIL=0   # set to 1 when a certificate was refused because of its dates
 VERIFY_ACTIONS=()   # "replace|host|old_ip|new_ip" or "disable|host|ip|reason" (ip empty if unpinned)
 VERIFY_USABLE=0     # servers/pools that work as-is or after an IP replacement
 VERIFY_POOL_PROBLEMS=0  # failing pools; reported only, never edited by --fix
+VERIFY_SKIPPED=0        # sources that could not be judged (no DNS answer, clock not set)
 
 # NTS key exchange on ip:4460 with the hostname as SNI. Passes only if the
 # certificate verifies for that hostname AND the server agrees to ntske/1 --
@@ -1750,6 +1798,8 @@ nts_ke_probe_once() {
         return 0
     fi
     if grep -qE 'Verify return code: [1-9]' <<<"$out"; then
+        # 9: not yet valid, 10: expired.
+        ! grep -qE 'Verify return code: (9|10) ' <<<"$out" || PROBE_DATE_FAIL=1
         PROBE_REASON="certificate not valid for ${host} ($(grep -oE 'Verify return code: [0-9]+ \([^)]*\)' <<<"$out" | head -n1 | sed -E 's/.*\((.*)\)$/\1/'))"
     elif grep -q 'No ALPN negotiated' <<<"$out"; then
         PROBE_REASON="TLS answers on ${NTS_KE_PORT} but it is not NTS-KE"
@@ -1761,39 +1811,55 @@ nts_ke_probe_once() {
     return 1
 }
 
+# True if ntpd-rs reports a synchronized clock.
+clock_synced() {
+    local stratum
+    stratum="$(current_stratum)"
+    [[ "$stratum" =~ ^[0-9]+$ ]] && [ "$stratum" -lt 16 ]
+}
+
+# True if the last probes failed on certificate dates while this box's own clock
+# isn't known to be right: then the clock may be what is wrong (a boot with a
+# dead RTC battery makes recently renewed certificates "not yet valid").
+dates_unreliable() { [ "$PROBE_DATE_FAIL" -eq 1 ] && ! clock_synced; }
+
+# Prints the answer section for name $1, record type $2 from resolver $3.
+# Returns 2 unless the resolver really answered: a timeout, SERVFAIL or REFUSED
+# says nothing about the name (dig exits 0 for the last two).
+dig_answer() {
+    local out
+    out="$(dig +noall +comments +answer +time=3 +tries=2 "$1" "$2" "@$3" 2>/dev/null)" || return 2
+    grep -qE 'status: (NOERROR|NXDOMAIN),' <<<"$out" || return 2
+    grep -v '^;' <<<"$out" || true
+}
+
 # Current A/AAAA addresses for a name from NTPD_RS_VERIFY_RESOLVER (one per line).
 # Asking a public resolver directly bypasses this box's DNS, which would just
 # return the /etc/hosts pins.
-# Returns 2 (printing nothing) if a query got no answer at all, so a timeout
-# is never mistaken for "name does not resolve".
+# Returns 2 if a query got no usable answer (what the other one returned is
+# still printed), so that is never mistaken for "name does not resolve".
 resolve_host() {
-    local host="$1" type out rc=0 lost=0
-    local addr
+    local host="$1" type out addr lost=0
     dns_usable || return 0
     for type in A AAAA; do
-        out="$(dig +short +time=3 +tries=2 "$host" "$type" "@${NTPD_RS_VERIFY_RESOLVER}" 2>/dev/null)" || rc=$?
-        # dig exits 9 when the server never answered.
-        [ "$rc" -ne 9 ] || lost=1
-        rc=0
-        # +short also prints CNAME targets; keep the addresses only.
+        out="$(dig_answer "$host" "$type" "$NTPD_RS_VERIFY_RESOLVER")" || lost=1
+        # The answer also holds the CNAMEs on the way; keep the addresses only.
         while read -r addr; do
             is_ip "$addr" && printf '%s\n' "$addr"
-        done <<<"$out"
+        done < <(awk -v t="$type" '$4 == t { print $5 }' <<<"$out")
     done
     [ "$lost" -eq 0 ] || return 2
     return 0
 }
 
-# Fills array $1 with resolve_host $2. Returns 2 if the lookup timed out.
+# Fills array $1 with resolve_host $2. Returns 2 if the list may be incomplete.
 resolve_into() {
     local -n _dest="$1"
     local out rc=0
     out="$(resolve_host "$2")" || rc=$?
     _dest=()
     [ -z "$out" ] || mapfile -t _dest <<<"$out"
-    if [ "$rc" -eq 2 ] && [ "${#_dest[@]}" -eq 0 ]; then
-        return 2
-    fi
+    [ "$rc" -ne 2 ] || return 2
     return 0
 }
 
@@ -1825,11 +1891,11 @@ system_resolver() {
 
 # Target hostnames of the _ntske._tcp SRV records for a pool, one per line,
 # from the given resolver. The SRV port is ignored, as ntpd-rs does (it always
-# uses 4460 for SRV targets).
+# uses 4460 for SRV targets). Returns 2 if the resolver gave no usable answer.
 srv_targets() {
-    local name="$1" resolver="$2"
-    dig +short +time=3 +tries=1 "_ntske._tcp.${name}." SRV "@${resolver}" 2>/dev/null \
-        | awk 'NF == 4 && $1 ~ /^[0-9]+$/ { sub(/\.$/, "", $4); print $4 }' \
+    local name="$1" resolver="$2" out
+    out="$(dig_answer "_ntske._tcp.${name}." SRV "$resolver")" || return 2
+    awk '$4 == "SRV" && NF == 8 { sub(/\.$/, "", $8); print $8 }' <<<"$out" \
         | grep -E "$HOSTNAME_RE" | awk '!seen[$0]++' || true
 }
 
@@ -1849,6 +1915,14 @@ srv_dnssec_status() {
     fi
 }
 
+# Reports a source that could not be judged. Not a problem, and never edited.
+skip_source() {
+    VERIFY_SKIPPED=$((VERIFY_SKIPPED + 1))
+    log "  SKIP   $1 ($2)"
+}
+
+CLOCK_SKIP_REASON="this box's clock is not synchronized, so its certificate dates can't be judged"
+
 pool_problem() {
     VERIFY_POOL_PROBLEMS=$((VERIFY_POOL_PROBLEMS + 1))
     log "  FAIL   $1 ($2)"
@@ -1858,17 +1932,15 @@ pool_problem() {
 # failure is only reported (VERIFY_POOL_PROBLEMS).
 verify_pool() {
     parse_pool_entry "$1"
-    local name="${POOL_ADDR%.}" label tgt ip ok=0 tried=0 ns status dnssec_note="" last_reason=""
-    local -a targets ips
+    local name="${POOL_ADDR%.}" label tgt ip ok=0 tried=0 ns status dnssec_note="" last_reason="" out dns_lost=0
+    local -a targets=() ips
+    PROBE_DATE_FAIL=0
 
     if [ "$POOL_SRV" = "false" ]; then
         label="pool ${name} (no SRV)"
-        if ! dns_usable; then log "  SKIP   ${label} (needs dig and an answering resolver)"; return 0; fi
-        if ! resolve_into ips "$name"; then
-            log "  SKIP   ${label} (DNS lookup timed out)"
-            return 0
-        fi
-        if [ "${#ips[@]}" -eq 0 ]; then
+        if ! dns_usable; then skip_source "$label" "needs dig and an answering resolver"; return 0; fi
+        resolve_into ips "$name" || dns_lost=1
+        if [ "${#ips[@]}" -eq 0 ] && [ "$dns_lost" -eq 0 ]; then
             pool_problem "$label" "name does not resolve"
             return 0
         fi
@@ -1879,13 +1951,23 @@ verify_pool() {
                 return 0
             fi
         done
-        pool_problem "$label" "${PROBE_REASON} at ${ips[*]}"
+        if [ "$dns_lost" -eq 1 ]; then
+            skip_source "$label" "DNS lookup failed"
+        elif dates_unreliable; then
+            skip_source "$label" "$CLOCK_SKIP_REASON"
+        else
+            pool_problem "$label" "${PROBE_REASON} at ${ips[*]}"
+        fi
         return 0
     fi
 
     label="pool ${name} (SRV _ntske._tcp.${name})"
-    if ! dns_usable; then log "  SKIP   ${label} (needs dig and an answering resolver)"; return 0; fi
-    mapfile -t targets < <(srv_targets "$name" "$NTPD_RS_VERIFY_RESOLVER")
+    if ! dns_usable; then skip_source "$label" "needs dig and an answering resolver"; return 0; fi
+    if ! out="$(srv_targets "$name" "$NTPD_RS_VERIFY_RESOLVER")"; then
+        skip_source "$label" "DNS lookup failed"
+        return 0
+    fi
+    [ -z "$out" ] || mapfile -t targets <<<"$out"
     if [ "${#targets[@]}" -eq 0 ]; then
         pool_problem "$label" "no SRV records via ${NTPD_RS_VERIFY_RESOLVER}"
         return 0
@@ -1895,7 +1977,7 @@ verify_pool() {
         [ "$tried" -lt "$POOL_PROBE_LIMIT" ] || break
         tried=$((tried + 1))
         last_reason="${tgt}: does not resolve"
-        resolve_into ips "$tgt" || last_reason="${tgt}: DNS lookup timed out"
+        resolve_into ips "$tgt" || last_reason="${tgt}: DNS lookup failed"
         for ip in "${ips[@]}"; do
             if nts_ke_probe "$ip" "$tgt"; then
                 ok=$((ok + 1))
@@ -1920,7 +2002,9 @@ verify_pool() {
         esac
     fi
 
-    if [ "$ok" -eq 0 ]; then
+    if [ "$ok" -eq 0 ] && dates_unreliable; then
+        skip_source "$label" "$CLOCK_SKIP_REASON"
+    elif [ "$ok" -eq 0 ]; then
         pool_problem "$label" "none of the ${tried} SRV targets tested answered NTS-KE (last: ${last_reason})${dnssec_note:+; ${dnssec_note}}"
     elif [ -n "$dnssec_note" ]; then
         pool_problem "$label" "$dnssec_note"
@@ -1940,6 +2024,7 @@ verify_sources() {
     VERIFY_ACTIONS=()
     VERIFY_USABLE=0
     VERIFY_POOL_PROBLEMS=0
+    VERIFY_SKIPPED=0
     if ! command -v openssl &>/dev/null; then
         log "Cannot check NTS servers: openssl is not installed."
         return 2
@@ -1953,18 +2038,15 @@ verify_sources() {
         parse_server_entry "$entry"
         host="$SERVER_HOST"
         ip="$SERVER_IP"
-        # A timed-out lookup is "unknown", never "does not resolve".
+        PROBE_DATE_FAIL=0
+        # A failed lookup is "unknown", never "does not resolve".
         dns_lost=0
         resolve_into dns_ips "$host" || dns_lost=1
 
         # Unpinned: ntpd-rs uses whatever DNS returns, so test exactly that.
         if [ -z "$ip" ]; then
             if ! dns_usable; then
-                log "  SKIP   ${host} (not pinned; needs dig and an answering resolver)"
-                continue
-            fi
-            if [ "$dns_lost" -eq 1 ]; then
-                log "  SKIP   ${host} (not pinned; DNS lookup timed out)"
+                skip_source "$host" "not pinned; needs dig and an answering resolver"
                 continue
             fi
             found=""
@@ -1977,6 +2059,10 @@ verify_sources() {
             if [ -n "$found" ]; then
                 VERIFY_USABLE=$((VERIFY_USABLE + 1))
                 log "  OK     ${host} (not pinned; ${found} answers)"
+            elif [ "$dns_lost" -eq 1 ]; then
+                skip_source "$host" "not pinned; DNS lookup failed"
+            elif dates_unreliable; then
+                skip_source "$host" "$CLOCK_SKIP_REASON"
             else
                 if [ "${#dns_ips[@]}" -eq 0 ]; then
                     pinned_reason="name does not resolve"
@@ -2013,6 +2099,8 @@ verify_sources() {
             VERIFY_USABLE=$((VERIFY_USABLE + 1))
             VERIFY_ACTIONS+=("replace|${host}|${ip}|${found}")
             log "  STALE  ${host} ${ip} -> ${found} (pinned IP: ${pinned_reason})"
+        elif dates_unreliable; then
+            skip_source "${host} ${ip}" "$CLOCK_SKIP_REASON"
         else
             if [ "${#dns_ips[@]}" -eq 0 ]; then
                 # Only a real answer says the name is gone.
@@ -2034,7 +2122,11 @@ verify_sources() {
     total=$(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} ))
     problems=$(( ${#VERIFY_ACTIONS[@]} + VERIFY_POOL_PROBLEMS ))
     if [ "$problems" -eq 0 ]; then
-        log "All checked sources are OK ($(sources_summary))."
+        if [ "$VERIFY_SKIPPED" -gt 0 ]; then
+            log "No problems found, but ${VERIFY_SKIPPED} of ${total} sources could not be checked (SKIP above); try again later."
+        else
+            log "All checked sources are OK ($(sources_summary))."
+        fi
         return 0
     fi
     log "${problems} of ${total} sources need attention; ${VERIFY_USABLE} usable."
@@ -2971,8 +3063,7 @@ main() {
     # Rotate under the lock: two runs rotating at once would replace .1 with
     # an almost empty log and lose the older history.
     [ "$mode" != "install-env" ] || begin_install_record "$install_arg" "$expect" "$apply"
-    [ "$mode" = "verify" ] || { acquire_lock "$mode"; remove_leftovers; }
-    rotate_log
+    [ "$mode" = "verify" ] || { acquire_lock "$mode"; remove_leftovers; rotate_log; }
     log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
     case "$mode" in
         enforce)     mode_enforce "$cli_url" ;;
