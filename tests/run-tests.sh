@@ -913,7 +913,7 @@ t_machine_interface() (
     check_eq "validate: a file that exits early is refused" false "$(jq -r .ok <<<"$out")"
 
     printf 'NTPD_RS_NTS_SERVERS=("a.example.org")\n' > "$cand"
-    printf 'NTPD_RS_INTERCEPT_EXEMPT=("0.0.0.0/0")\nNTPD_RS_NTS_SERVERS=("a.example.org")\n' > "$cand"
+    printf 'NTPD_RS_INTERCEPT_EXEMPT=("0.0.0.0/0")\nNTPD_RS_NTS_SERVERS=("a.example.org" "b.example.org" "c.example.org")\n' > "$cand"
     out="$(mode_validate "$cand" 2>/dev/null)"
     check_eq "validate: warnings are reported" 1 "$(jq '.warnings | length' <<<"$out")"
     check_eq "validate: warning file still ok" true "$(jq -r .ok <<<"$out")"
@@ -1267,6 +1267,150 @@ t_fix_keeps_everything_else() (
     check_eq "an edit that lost lines is not installed" "$before" "$(cat "$ENV_FILE")"
 )
 
+# A resolver that answers SERVFAIL or REFUSED (dig exits 0) has said nothing about the name.
+t_verify_dns_status() (
+    setup
+    write_env '  "good.example.org"
+  "servfail.example.org"
+  "half.example.org"
+  "gone.example.org"' '  "srvfail.example.org"
+  "nosrv.example.org:2:nosrv"'
+    load_env 2>/dev/null
+    local before
+    before="$(cat "$ENV_FILE")"
+    # Output shapes of the real dig, for both "+short" and "+comments +answer" callers.
+    dig() {
+        local a name="" type="" short=0 status=NOERROR ans=""
+        for a in "$@"; do
+            case "$a" in
+                +short) short=1 ;; +*|@*) ;;
+                A|AAAA|SRV|NS) type="$a" ;; *) name="${a%.}" ;;
+            esac
+        done
+        case "$name/$type" in
+            good.example.org/A)       ans="192.0.2.1" ;;
+            half.example.org/AAAA)    ans="2001:db8::1" ;;
+            half.example.org/A|servfail.example.org/*|nosrv.example.org/*) status=SERVFAIL ;;
+            _ntske._tcp.srvfail.example.org/*) status=REFUSED ;;
+            gone.example.org/*)       status=NXDOMAIN ;;
+        esac
+        if [ "$short" -eq 1 ]; then [ -z "$ans" ] || echo "$ans"; return 0; fi
+        printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 1\n' "$status"
+        [ -z "$ans" ] || printf '%s.\t300\tIN\t%s\t%s\n' "$name" "$type" "$ans"
+    }
+    nts_ke_probe_once() { PROBE_REASON="no response on 4460"; [ "$1" = 192.0.2.1 ]; }
+    verify_sources >/dev/null 2>"${T}/log.txt"
+    check_eq "only the name that is really gone is dead" "disable|gone.example.org||name does not resolve" "${VERIFY_ACTIONS[*]}"
+    check_eq "a refused SRV lookup is not a pool problem" 0 "$VERIFY_POOL_PROBLEMS"
+    check_eq "four sources reported as skipped" 4 "$(grep -c '  SKIP  ' "${T}/log.txt")"
+    apply_source_fixes 2>/dev/null
+    check "--fix keeps the servers it could not judge" \
+        eval '[ "$(env_file_entries "$ENV_FILE" | grep -c -E "^S(good|servfail|half)")" -eq 3 ]'
+    check "--fix still disables the dead one" eval '! env_file_entries "$ENV_FILE" | grep -q gone.example.org'
+    check "(the file did change)" [ "$before" != "$(cat "$ENV_FILE")" ]
+)
+
+t_srv_parsing() (
+    setup
+    dig() {
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; OPT PSEUDOSECTION:\n'
+        printf '_ntske._tcp.p.example.org. 60\tIN\tSRV\t10 5 4460 a.example.org.\n'
+        printf '_ntske._tcp.p.example.org. 60\tIN\tSRV\t10 5 4460 b.example.org.\n'
+        printf '_ntske._tcp.p.example.org. 60\tIN\tSRV\t20 5 4460 a.example.org.\n'
+    }
+    check_eq "SRV targets, once each" "a.example.org b.example.org" "$(srv_targets p.example.org 192.0.2.53 | paste -sd' ')"
+    dig() {
+        printf ';; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n'
+        printf 'w.example.org.\t60\tIN\tCNAME\tx.example.net.\nx.example.net.\t60\tIN\tA\t192.0.2.9\n'
+    }
+    check_eq "CNAMEs on the way are not addresses" "192.0.2.9" "$(NTPD_RS_VERIFY_RESOLVER=192.0.2.53; resolve_host w.example.org | sort -u)"
+)
+
+# With the box's clock wrong, good certificates look expired or not yet valid.
+t_verify_clock() (
+    setup
+    write_env '  "ok.example.org:192.0.2.1"
+  "renewed.example.org:192.0.2.2"
+  "other.example.org:192.0.2.3"'
+    load_env 2>/dev/null
+    dig() { return 9; }
+    # What openssl s_client prints (codes 9 and 10 captured from a real handshake).
+    mkdir -p "${T}/bin"
+    cat > "${T}/bin/openssl" <<'EOF'
+#!/bin/bash
+case "$*" in
+    *192.0.2.1:*) echo "ALPN protocol: ntske/1"; echo "Verify return code: 0 (ok)" ;;
+    *192.0.2.2:*) echo "ALPN protocol: ntske/1"; echo "Verify return code: 9 (certificate is not yet valid)" ;;
+    *)            echo "ALPN protocol: ntske/1"; echo "Verify return code: 62 (hostname mismatch)" ;;
+esac
+EOF
+    chmod +x "${T}/bin/openssl"
+    PATH="${T}/bin:$PATH"
+    current_stratum() { echo 16; }
+    verify_sources >/dev/null 2>&1
+    check_eq "clock not synchronized: date failure is not judged, other failures are" \
+        "disable|other.example.org|192.0.2.3|certificate not valid for other.example.org (hostname mismatch)" "${VERIFY_ACTIONS[*]}"
+    current_stratum() { echo 2; }
+    verify_sources >/dev/null 2>&1
+    check_eq "clock synchronized: the certificate is what is wrong" 2 "${#VERIFY_ACTIONS[@]}"
+)
+
+# ntpd-rs never sets the clock with fewer sources than minimum-agreeing-sources (default 3).
+t_few_sources() (
+    setup
+    LAN_IFACES=(br0); LAN_V4_ADDRS=(192.168.1.1); LAN_V6_TARGET=()
+    write_env '  "a.example.org"
+  "b.example.org"'
+    load_env 2>"${T}/err"
+    check "two sources: minimum lowered to two" eval 'render_ntp_config | grep -qx "minimum-agreeing-sources = 2"'
+    check "two sources: warning" grep -q 'WARNING: only 2 time source' "${T}/err"
+    write_env '  "a.example.org"' '  "p.example.org:2"'
+    load_env 2>"${T}/err"
+    check "a pool counts as its count: ntp.toml is as before" eval '! render_ntp_config | grep -q synchronization'
+    check "and no warning" eval '! grep -q WARNING "${T}/err"'
+    write_env '  "A.example.org:192.0.2.1"
+  "a.example.org:192.0.2.2"
+  "c.example.org"'
+    check_fails "same name in another case is a duplicate" load_env
+)
+
+t_lan_wait() (
+    setup
+    local tries=0
+    sleep() { :; }
+    sync_static_ula() { :; }
+    IP=true
+    find_lan_ifaces() { tries=$((tries + 1)); LAN_IFACES=(); [ "$tries" -lt 3 ] || LAN_IFACES=(br0); }
+    discover_network 2>/dev/null
+    check_eq "waits for a LAN interface that comes up late" "br0" "${LAN_IFACES[*]}"
+    find_lan_ifaces() { LAN_IFACES=(); }
+    check_fails "gives up in the end" discover_network
+)
+
+t_download_bound() (
+    setup
+    # A server that stalls: curl's own --max-time starts over with every retry.
+    mkdir -p "${T}/bin"
+    printf '#!/bin/bash\nsleep 20\n' > "${T}/bin/curl"
+    chmod +x "${T}/bin/curl"
+    PATH="${T}/bin:$PATH"
+    DOWNLOAD_MAX_TIME=1
+    local t0="$SECONDS"
+    check_fails "stalled download fails" download_file https://example.org/x.deb "${T}/x.deb"
+    check "within its time limit" [ $((SECONDS - t0)) -lt 10 ]
+)
+
+t_verify_leaves_log_alone() (
+    # --verify-sources runs without the lock; rotating there could throw away the older log.
+    setup
+    LOG_MAX_BYTES=10
+    printf 'older than ten bytes\n' > "$LOG_FILE"
+    protect_output() { :; }
+    mode_verify_sources() { :; }
+    (main --verify-sources) >/dev/null 2>&1
+    check "no rotation without the lock" [ ! -e "${LOG_FILE}.1" ]
+)
+
 # ─────────────────── MAIN ──────────────────────
 if [ "${EUID}" -ne 0 ]; then
     echo "Run as root (sudo $0)." >&2
@@ -1278,7 +1422,8 @@ for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_so
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
          t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
          t_env_changed_while_loading t_env_backup_integrity t_leftovers t_install_record_refused \
-         t_static_ula_interrupted t_fix_keeps_everything_else t_iptables; do
+         t_static_ula_interrupted t_fix_keeps_everything_else t_verify_dns_status t_srv_parsing t_verify_clock \
+         t_few_sources t_lan_wait t_download_bound t_verify_leaves_log_alone t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
