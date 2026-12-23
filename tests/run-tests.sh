@@ -1306,7 +1306,7 @@ t_verify_dns_status() (
     apply_source_fixes 2>/dev/null
     check "--fix keeps the servers it could not judge" \
         eval '[ "$(env_file_entries "$ENV_FILE" | grep -c -E "^S(good|servfail|half)")" -eq 3 ]'
-    check "--fix still disables the dead one" eval '! env_file_entries "$ENV_FILE" | grep -q gone.example.org'
+    check "--fix still disables the dead one" eval '! grep -q gone.example.org <<<"$(env_file_entries "$ENV_FILE")"'
     check "(the file did change)" [ "$before" != "$(cat "$ENV_FILE")" ]
 )
 
@@ -1362,11 +1362,11 @@ t_few_sources() (
     write_env '  "a.example.org"
   "b.example.org"'
     load_env 2>"${T}/err"
-    check "two sources: minimum lowered to two" eval 'render_ntp_config | grep -qx "minimum-agreeing-sources = 2"'
+    check "two sources: minimum lowered to two" grep -qx "minimum-agreeing-sources = 2" <<<"$(render_ntp_config)"
     check "two sources: warning" grep -q 'WARNING: only 2 time source' "${T}/err"
     write_env '  "a.example.org"' '  "p.example.org:2"'
     load_env 2>"${T}/err"
-    check "a pool counts as its count: ntp.toml is as before" eval '! render_ntp_config | grep -q synchronization'
+    check "a pool counts as its count: ntp.toml is as before" eval '! grep -q synchronization <<<"$(render_ntp_config)"'
     check "and no warning" eval '! grep -q WARNING "${T}/err"'
     write_env '  "A.example.org:192.0.2.1"
   "a.example.org:192.0.2.2"
