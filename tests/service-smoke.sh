@@ -15,6 +15,12 @@ set -uo pipefail
 
 [ "${1:-}" = "--modify-this-system" ] || { sed -n '3,14s/^# \{0,1\}//p' "$0"; exit 2; }
 
+# Uses plain dpkg, which must never happen on a Firewalla (see run_apt in the installer).
+if [ -e /home/pi/.firewalla ] || [ -e /home/pi/firewalla ]; then
+    echo "This is a Firewalla: not running here." >&2
+    exit 2
+fi
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 FAILED=0
 check() {  # check "name" command...
