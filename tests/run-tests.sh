@@ -1399,17 +1399,26 @@ t_refresh_pins() (
         esac
     }
     # Every pinned IP works, and so do the new ones except .99 and .98.
-    nts_ke_probe_once() { PROBE_REASON="connection refused on 4460"; [[ "$1" != 192.0.2.9[89] ]]; }
+    nts_ke_probe_once() {
+        echo "$1" >>"${T}/probes"
+        PROBE_REASON=""
+        [[ "$1" == 192.0.2.9[89] ]] || return 0
+        PROBE_REASON="no response on 4460"
+        return 1
+    }
 
     check "plain check: all fine" eval 'verify_sources >"${T}/out" 2>&1'
     check_eq "plain check: nothing to change" 0 "${#VERIFY_ACTIONS[@]}"
     check "plain check: says how to refresh" grep -q -- '^.*2 pinned IP(s) work but are no longer in DNS.*--refresh' "${T}/out"
+    check "plain check: doesn't test the new addresses" eval '! grep -q "^192.0.2.9[89]" "${T}/probes"'
 
     VERIFY_REFRESH=1
     verify_sources >"${T}/out" 2>&1
     check_eq "refresh: only the moved server, to a listed IP that works" \
         "replace|moved.example.org|192.0.2.2|192.0.2.22" "${VERIFY_ACTIONS[*]}"
-    check "refresh: a server whose listed IPs fail keeps its pin" grep -q 'untested.example.org 192.0.2.3 (works; stays pinned' "${T}/out"
+    check "refresh: a server whose listed IPs fail keeps its pin" \
+        grep -qF 'untested.example.org 192.0.2.3 (works; stays pinned: DNS now lists 192.0.2.98, but no response on 4460)' "${T}/out"
+    check_eq "refresh: an address that doesn't answer gets one try" 1 "$(grep -c '^192.0.2.98$' "${T}/probes")"
     apply_source_fixes >/dev/null 2>&1
     check "refresh: written to the env file" grep -qF '"moved.example.org:192.0.2.22"' "$ENV_FILE"
     check_eq "refresh: every other entry unchanged" 4 \
