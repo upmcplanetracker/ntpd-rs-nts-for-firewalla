@@ -1378,6 +1378,47 @@ t_srv_parsing() (
 )
 
 # With the box's clock wrong, good certificates look expired or not yet valid.
+t_refresh_pins() (
+    setup
+    write_env '  "stays.example.org:192.0.2.1"
+  "moved.example.org:192.0.2.2"
+  "untested.example.org:192.0.2.3"
+  "v6.example.org:2001:DB8::6"
+  "half.example.org:192.0.2.5"' '  "pool.example.org"'
+    load_env 2>/dev/null
+    verify_pool() { :; }
+    check_resolver() { DNS_OK=1; }
+    have_dig() { return 0; }
+    resolve_host() {
+        case "$1" in
+            stays.*)    printf '192.0.2.1\n192.0.2.11\n' ;;
+            moved.*)    printf '192.0.2.99\n192.0.2.22\n2001:db8::22\n' ;;
+            untested.*) printf '192.0.2.98\n' ;;
+            v6.*)       printf '192.0.2.6\n2001:db8::6\n' ;;
+            half.*)     printf '2001:db8::5\n'; return 2 ;;   # the A lookup failed
+        esac
+    }
+    # Every pinned IP works, and so do the new ones except .99 and .98.
+    nts_ke_probe_once() { PROBE_REASON="connection refused on 4460"; [[ "$1" != 192.0.2.9[89] ]]; }
+
+    check "plain check: all fine" eval 'verify_sources >"${T}/out" 2>&1'
+    check_eq "plain check: nothing to change" 0 "${#VERIFY_ACTIONS[@]}"
+    check "plain check: says how to refresh" grep -q -- '^.*2 pinned IP(s) work but are no longer in DNS.*--refresh' "${T}/out"
+
+    VERIFY_REFRESH=1
+    verify_sources >"${T}/out" 2>&1
+    check_eq "refresh: only the moved server, to a listed IP that works" \
+        "replace|moved.example.org|192.0.2.2|192.0.2.22" "${VERIFY_ACTIONS[*]}"
+    check "refresh: a server whose listed IPs fail keeps its pin" grep -q 'untested.example.org 192.0.2.3 (works; stays pinned' "${T}/out"
+    apply_source_fixes >/dev/null 2>&1
+    check "refresh: written to the env file" grep -qF '"moved.example.org:192.0.2.22"' "$ENV_FILE"
+    check_eq "refresh: every other entry unchanged" 4 \
+        "$(env_file_entries "$ENV_FILE" | grep -cxE 'S(stays.example.org:192.0.2.1|untested.example.org:192.0.2.3|v6.example.org:2001:DB8::6|half.example.org:192.0.2.5)')"
+    load_env 2>/dev/null
+    verify_sources >/dev/null 2>&1
+    check_eq "refresh again: nothing left to do" 0 "${#VERIFY_ACTIONS[@]}"
+)
+
 t_verify_clock() (
     setup
     write_env '  "ok.example.org:192.0.2.1"
@@ -1473,7 +1514,7 @@ for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_so
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
          t_hooks_and_lock t_restart_tracking t_sandbox t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
          t_env_changed_while_loading t_env_backup_integrity t_leftovers t_install_record_refused \
-         t_static_ula_interrupted t_fix_keeps_everything_else t_verify_dns_status t_srv_parsing t_verify_clock \
+         t_static_ula_interrupted t_fix_keeps_everything_else t_refresh_pins t_verify_dns_status t_srv_parsing t_verify_clock \
          t_few_sources t_lan_wait t_download_bound t_verify_leaves_log_alone t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
