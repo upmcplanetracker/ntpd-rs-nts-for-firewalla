@@ -2096,15 +2096,21 @@ verify_pool() {
     fi
 }
 
-# Prints the first of the addresses $3... that serves NTS for host $1 and is of the
-# same kind (IPv4 or IPv6) as $2, the pinned one. Nothing if none does.
-current_address() {
+CURRENT_ADDRESS=""   # set by find_current_address
+
+# Sets CURRENT_ADDRESS to the first of the addresses $3... that serves NTS for
+# host $1 and is of the same kind (IPv4 or IPv6) as $2, the pinned one. If none
+# does it is empty and PROBE_REASON says why. One try each: the pinned IP works,
+# so nothing is lost if an answer is.
+find_current_address() {
     local host="$1" pinned="$2" addr
     shift 2
+    CURRENT_ADDRESS=""
+    PROBE_REASON="not the same kind of address (IPv4/IPv6)"
     for addr in "$@"; do
         if is_ipv4 "$pinned"; then is_ipv4 "$addr" || continue; else is_ipv6 "$addr" || continue; fi
-        if nts_ke_probe "$addr" "$host"; then
-            printf '%s' "$addr"
+        if nts_ke_probe_once "$addr" "$host"; then
+            CURRENT_ADDRESS="$addr"
             return 0
         fi
     done
@@ -2182,13 +2188,13 @@ verify_sources() {
                 if [ "$dns_lost" -eq 0 ] && [ "$VERIFY_REFRESH" -eq 0 ]; then
                     VERIFY_MOVED=$((VERIFY_MOVED + 1))
                 elif [ "$dns_lost" -eq 0 ]; then
-                    found="$(current_address "$host" "$ip" "${dns_ips[@]}")"
-                    if [ -n "$found" ]; then
-                        VERIFY_ACTIONS+=("replace|${host}|${ip}|${found}")
-                        log "  MOVED  ${host} ${ip} -> ${found} (the pinned IP still works, but DNS no longer lists it)"
+                    find_current_address "$host" "$ip" "${dns_ips[@]}"
+                    if [ -n "$CURRENT_ADDRESS" ]; then
+                        VERIFY_ACTIONS+=("replace|${host}|${ip}|${CURRENT_ADDRESS}")
+                        log "  MOVED  ${host} ${ip} -> ${CURRENT_ADDRESS} (the pinned IP still works, but DNS no longer lists it)"
                         continue
                     fi
-                    note=" (works; stays pinned, as the ones DNS now lists fail: ${dns_ips[*]})"
+                    note=" (works; stays pinned: DNS now lists ${dns_ips[*]}, but ${PROBE_REASON})"
                 fi
             fi
             log "  OK     ${host} ${ip}${note}"
@@ -2230,7 +2236,7 @@ verify_sources() {
     done
 
     if [ "$VERIFY_MOVED" -gt 0 ]; then
-        log "${VERIFY_MOVED} pinned IP(s) work but are no longer in DNS (see above). To pin current ones: --verify-sources --refresh"
+        log "${VERIFY_MOVED} pinned IP(s) work but are no longer in DNS (see above). '--verify-sources --refresh' tests the new ones and pins one only if it serves NTS; until then the old ones stay in use."
     fi
     total=$(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} ))
     problems=$(( ${#VERIFY_ACTIONS[@]} + VERIFY_POOL_PROBLEMS ))
