@@ -169,6 +169,9 @@ APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
 LAST_INSTALL_FILE="${STATE_DIR}/last-install.json"
 # Optional extras of the machine interface, listed in --status as "features".
 SCRIPT_FEATURES=(lock-wait last-install protect-output)
+# 1 with --refresh: --verify-sources also replaces pinned IPs that still work but
+# have left DNS.
+VERIFY_REFRESH=0
 # Set while --install-env runs; read by cleanup to record its outcome.
 INSTALL_RECORD=""
 
@@ -297,7 +300,7 @@ rotate_log() {
 
 usage() {
     cat <<EOF
-Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollback] [https-url-to-ntpd-rs-deb]
+Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refresh] | --rollback] [https-url-to-ntpd-rs-deb]
        sudo ${SCRIPT_PATH} --status --json
        sudo ${SCRIPT_PATH} --validate --env FILE --json
        sudo ${SCRIPT_PATH} --install-env FILE --expect-sha SHA|none [--apply]
@@ -321,6 +324,9 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix] | --rollb
                     in NTPD_RS_NTS_SERVERS are edited, never pools; the file is left alone
                     if the edit doesn't come out as expected. Exits ${EXIT_SOURCES_NEED_FIX} if anything is
                     left to fix by hand.
+  --verify-sources --refresh
+                    Like --fix, and also replaces pinned IPs that still work but that DNS no
+                    longer lists for the name, with a listed one that passes the check.
   --rollback        Emergency revert: disable this script in post_main.d, remove intercept
                     rules, stop ntpd-rs, remove hosts pins and apt pin, restore
                     systemd-timesyncd. Every step is tried; exits 1 if any failed.
@@ -2090,8 +2096,23 @@ verify_pool() {
     fi
 }
 
+# Prints the first of the addresses $3... that serves NTS for host $1 and is of the
+# same kind (IPv4 or IPv6) as $2, the pinned one. Nothing if none does.
+current_address() {
+    local host="$1" pinned="$2" addr
+    shift 2
+    for addr in "$@"; do
+        if is_ipv4 "$pinned"; then is_ipv4 "$addr" || continue; else is_ipv6 "$addr" || continue; fi
+        if nts_ke_probe "$addr" "$host"; then
+            printf '%s' "$addr"
+            return 0
+        fi
+    done
+}
+
 # Checks every server and pool. Fills VERIFY_ACTIONS / VERIFY_USABLE /
-# VERIFY_POOL_PROBLEMS.
+# VERIFY_POOL_PROBLEMS / VERIFY_MOVED. With VERIFY_REFRESH=1, a pinned IP that
+# works but isn't in DNS any more is replaced as well.
 # Returns 0 if all are fine, EXIT_SOURCES_NEED_FIX if any is stale, dead or a
 # failing pool, 2 if the check can't run (openssl missing).
 verify_sources() {
@@ -2101,6 +2122,7 @@ verify_sources() {
     VERIFY_USABLE=0
     VERIFY_POOL_PROBLEMS=0
     VERIFY_SKIPPED=0
+    VERIFY_MOVED=0
     if ! command -v openssl &>/dev/null; then
         log "Cannot check NTS servers: openssl is not installed."
         return 2
@@ -2154,8 +2176,20 @@ verify_sources() {
         if nts_ke_probe "$ip" "$host"; then
             VERIFY_USABLE=$((VERIFY_USABLE + 1))
             note=""
-            if [ "${#dns_ips[@]}" -gt 0 ] && [[ " ${dns_ips[*]} " != *" ${ip} "* ]]; then
+            if [ "${#dns_ips[@]}" -gt 0 ] && [[ " ${dns_ips[*]} " != *" ${ip,,} "* ]]; then
                 note=" (works; DNS now lists ${dns_ips[*]})"
+                # Half an answer doesn't show that the address is gone.
+                if [ "$dns_lost" -eq 0 ] && [ "$VERIFY_REFRESH" -eq 0 ]; then
+                    VERIFY_MOVED=$((VERIFY_MOVED + 1))
+                elif [ "$dns_lost" -eq 0 ]; then
+                    found="$(current_address "$host" "$ip" "${dns_ips[@]}")"
+                    if [ -n "$found" ]; then
+                        VERIFY_ACTIONS+=("replace|${host}|${ip}|${found}")
+                        log "  MOVED  ${host} ${ip} -> ${found} (the pinned IP still works, but DNS no longer lists it)"
+                        continue
+                    fi
+                    note=" (works; stays pinned, as the ones DNS now lists fail: ${dns_ips[*]})"
+                fi
             fi
             log "  OK     ${host} ${ip}${note}"
             continue
@@ -2195,6 +2229,9 @@ verify_sources() {
         verify_pool "$entry"
     done
 
+    if [ "$VERIFY_MOVED" -gt 0 ]; then
+        log "${VERIFY_MOVED} pinned IP(s) work but are no longer in DNS (see above). To pin current ones: --verify-sources --refresh"
+    fi
     total=$(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} ))
     problems=$(( ${#VERIFY_ACTIONS[@]} + VERIFY_POOL_PROBLEMS ))
     if [ "$problems" -eq 0 ]; then
@@ -3055,6 +3092,7 @@ main() {
             --update-config)  set_mode update ;;
             --verify-sources) set_mode verify ;;
             --fix)            fix=1 ;;
+            --refresh)        fix=1; VERIFY_REFRESH=1 ;;
             --rollback)       set_mode rollback ;;
             --status)         set_mode status ;;
             --validate)       set_mode validate ;;
@@ -3092,7 +3130,7 @@ main() {
         die "A package URL is only accepted in the default (install) mode."
     fi
     if [ "$fix" -eq 1 ] && [ "$mode" != "verify" ]; then
-        die "--fix is only valid together with --verify-sources."
+        die "--fix and --refresh are only valid together with --verify-sources."
     fi
     if [ "$json" -eq 1 ] && [ "$mode" != "status" ] && [ "$mode" != "validate" ]; then
         die "--json is only valid with --status or --validate."

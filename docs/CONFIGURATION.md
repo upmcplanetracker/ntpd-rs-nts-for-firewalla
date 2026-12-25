@@ -198,7 +198,7 @@ Each server is reported as:
 
 | Result | Meaning |
 |--------|---------|
-| `OK` | The pinned IP passes. If DNS also lists other addresses, they're shown as a note; nothing needs changing. |
+| `OK` | The pinned IP passes. If DNS no longer lists it, the current addresses are shown as a note. Nothing needs changing yet; see [`--refresh`](#refreshing-ips-that-still-work). |
 | `STALE` | The pinned IP fails, but one of the hostname's current addresses passes. The fix replaces the IP. |
 | `DEAD` | Neither the pinned IP nor any current address passes (or the name no longer resolves). The fix comments the line out. |
 
@@ -231,6 +231,14 @@ To apply the fixes:
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources --fix
 
 This saves a backup next to the file (`ntpd-rs.env.bak-YYYYMMDD-HHMMSS`; only the newest 7 are kept, see `ENV_BACKUP_KEEP` at the top of the script), replaces stale IPs, and comments out dead servers with a dated reason (for example `# "time.example.net:203.0.113.7"  # disabled 2026-12-05 by --verify-sources: TLS answers on 4460 but it is not NTS-KE`). To bring a server back, remove the `# ` in front of its line. The new list is then applied like `--update-config`.
+
+#### Refreshing IPs that still work
+
+`--fix` leaves a pinned IP alone as long as it works. When DNS no longer lists it, the operator has probably moved the server, and the old address may stop one day. To pin the current address now:
+
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --verify-sources --refresh
+
+This does everything `--fix` does and also replaces such IPs, which show up as `MOVED`. The new IP is one that DNS lists, of the same kind (IPv4 or IPv6), and that passes the NTS check; if none does, the old one stays. Some operators rotate which addresses DNS returns, so the same server can come up again another day. That does no harm, but each change restarts ntpd-rs.
 
 Only entries inside `NTPD_RS_NTS_SERVERS=( ... )` are edited; pools, comments and everything else in the file stay exactly as they were. If a dead server shares its line with other entries (for example a one-line `NTPD_RS_NTS_SERVERS=("a:1.2.3.4" "b:5.6.7.8")`), only that entry is cut out and recorded in a comment at the end of the line, so the other servers keep working. Before the file is replaced, the edited copy is loaded the same way the script loads it and must list exactly the expected servers and pools; if it doesn't (an unusual layout, such as entries built from variables), the file is not touched and the script tells you to make the change by hand. The new file replaces the old one in a single step, so an interrupted `--fix` can't leave a half-written env file.
 
