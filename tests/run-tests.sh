@@ -65,6 +65,7 @@ setup() {
     INTERCEPT_V4_FILE="${STATE_DIR}/intercept.v4"
     INTERCEPT_V6_FILE="${STATE_DIR}/intercept.v6"
     PURGE_MEMO_FILE="${STATE_DIR}/purge-skipped"
+    SANDBOX_MEMO_FILE="${STATE_DIR}/sandbox-skipped"
     STATIC_ULA_FILE="${STATE_DIR}/static-ula"
     ULA_PREFIX_FILE="${CONFIG_HOME}/ntpd-rs-ipv6-ula-prefix"
     SYS_IPV6_DIR="${T}/sys-ipv6"
@@ -427,7 +428,8 @@ make_systemctl_stub() {
 #!/bin/bash
 echo "\$*" >> "${T}/systemctl.calls"
 case "\$1" in
-    restart) [ ! -e "${T}/fail-restart" ] ;;
+    restart) [ ! -e "${T}/fail-restart" ] \\
+        && { [ ! -e "${T}/fail-in-sandbox" ] || [ ! -e "${T}/etc/systemd/system/ntpd-rs.service.d/10-sandbox.conf" ]; } ;;
     is-active) [ -e "${T}/active" ] ;;
     show) echo no ;;
     cat) exit 1 ;;
@@ -485,6 +487,53 @@ t_restart_tracking() (
         grep -q "^ExecStopPost=-+.* -t nat -F ${NAT_CHAIN}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
     check "drop-in reloads the saved intercept on start" \
         grep -q "^ExecStartPost=-+.*--noflush ${INTERCEPT_V4_FILE}\$" "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+)
+
+t_sandbox() (
+    setup
+    make_systemctl_stub
+    write_env '  "a.example.org:1.1.1.1"'
+    load_env 2>/dev/null
+    LAN_IFACES=(br0); LAN_V4_ADDRS=(192.168.1.1); LAN_V6_TARGET=()
+    ntp_ctl_bin() { :; }
+    apply_intercept_rules() { :; }
+    touch "${T}/active"
+    local file="${SYSTEMD_DIR}/ntpd-rs.service.d/10-sandbox.conf" before
+
+    (apply_and_enforce >/dev/null 2>&1)
+    check "sandbox drop-in written" grep -qx 'CapabilityBoundingSet=CAP_SYS_TIME CAP_NET_BIND_SERVICE' "$file"
+    check "box that starts with it: nothing remembered" [ ! -e "$SANDBOX_MEMO_FILE" ]
+
+    # A box that already runs an older setup gets it on the next run.
+    rm -f "$file"; : > "${T}/systemctl.calls"
+    (apply_and_enforce >/dev/null 2>&1)
+    check "added to an existing setup, with a reload and a restart" \
+        eval '[ -e "$file" ] && grep -q "^daemon-reload" "${T}/systemctl.calls" && grep -q "^restart" "${T}/systemctl.calls"'
+
+    # A broken config is not blamed on the sandbox.
+    before="$(cat "$file")"
+    LAN_V4_ADDRS=(192.168.1.1 192.168.2.1)
+    touch "${T}/fail-restart"
+    check_fails "a start that fails either way still fails" apply_and_enforce
+    check_eq "and the sandbox is put back" "$before" "$(cat "$file" 2>/dev/null)"
+    check "and not remembered as the cause" [ ! -e "$SANDBOX_MEMO_FILE" ]
+    rm -f "${T}/fail-restart"
+
+    # A box where ntpd-rs won't start in the sandbox: it runs without.
+    touch "${T}/fail-in-sandbox"
+    check "start that fails only in the sandbox: runs without it" eval '(apply_and_enforce) >"${T}/out" 2>&1'
+    check "and says so" grep -q "runs without" "${T}/out"
+    check "and the drop-in is gone" [ ! -e "$file" ]
+    : > "${T}/systemctl.calls"
+    (apply_and_enforce >/dev/null 2>&1)
+    check_fails "the next run does not try it again" grep -q "^restart" "${T}/systemctl.calls"
+    check "drop-in still gone" [ ! -e "$file" ]
+
+    # A changed sandbox gets a new chance.
+    printf 'other\n' > "$SANDBOX_MEMO_FILE"
+    rm -f "${T}/fail-in-sandbox"
+    (apply_and_enforce >/dev/null 2>&1)
+    check "a different sandbox is tried" [ -e "$file" ]
 )
 
 # Stub of `ip -6 addr replace/del/show` keeping "iface addr" lines in ${T}/addrs.
@@ -850,6 +899,7 @@ t_rollback() (
     printf 'script\n' > "$SCRIPT_PATH"
     mkdir -p "${SYSTEMD_DIR}/ntpd-rs.service.d" "$(dirname "$APT_PIN_FILE")"
     printf 'ours\n' > "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf"
+    printf 'ours\n' > "${SYSTEMD_DIR}/ntpd-rs.service.d/10-sandbox.conf"
     printf 'users own\n' > "${SYSTEMD_DIR}/ntpd-rs.service.d/local.conf"
     printf 'pin\n' > "$APT_PIN_FILE"
     printf '127.0.0.1 localhost\n%s\n1.1.1.1 x\n%s\n' "$HOSTS_BEGIN" "$HOSTS_END" > "$HOSTS_FILE"
@@ -858,6 +908,7 @@ t_rollback() (
     check "rollback succeeds" eval '(mode_rollback) >/dev/null 2>&1'
     check "hook disabled" [ -e "${SCRIPT_PATH}.disabled" ]
     check "our override removed" [ ! -e "${SYSTEMD_DIR}/ntpd-rs.service.d/override.conf" ]
+    check "our sandbox removed" [ ! -e "${SYSTEMD_DIR}/ntpd-rs.service.d/10-sandbox.conf" ]
     check "user's own drop-in kept" [ -e "${SYSTEMD_DIR}/ntpd-rs.service.d/local.conf" ]
     check "apt pin removed" [ ! -e "$APT_PIN_FILE" ]
     check_eq "hosts block removed" "127.0.0.1 localhost" "$(cat "$HOSTS_FILE")"
@@ -1420,7 +1471,7 @@ fi
 # Tests run in subshells, so count their results from what they print.
 for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_source_fixes \
          t_restart_counter t_installed_marker t_verify_package t_purge_guard t_run_apt t_install_package \
-         t_hooks_and_lock t_restart_tracking t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
+         t_hooks_and_lock t_restart_tracking t_sandbox t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
          t_env_changed_while_loading t_env_backup_integrity t_leftovers t_install_record_refused \
          t_static_ula_interrupted t_fix_keeps_everything_else t_verify_dns_status t_srv_parsing t_verify_clock \
          t_few_sources t_lan_wait t_download_bound t_verify_leaves_log_alone t_iptables; do
