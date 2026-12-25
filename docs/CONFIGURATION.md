@@ -71,7 +71,7 @@ The script will:
 *   **Mask & Lock** competing NTP services (`chrony`, `ntp`, `ntpdate`, `ntpsec`, `systemd-timesyncd`) via an apt preferences pin, once ntpd-rs is installed.
 *   **Pin** the NTS server IPs in a marked block in `/etc/hosts` (read from `/home/pi/.firewalla/config/ntpd-rs.env`) so ntpd-rs can resolve hostnames without depending on local DNS early in boot.
 *   **Apply** `iptables` and `ip6tables` redirect rules in a dedicated `NTPD_RS_INTERCEPT` nat chain, rebuilt on every run, so NTP traffic on all LAN interfaces reaches the local ntpd-rs.
-*   **Add** a systemd override so ntpd-rs restarts automatically if it crashes (the upstream unit ships with `Restart=no`).
+*   **Add** a systemd override so ntpd-rs restarts automatically if it crashes (the upstream unit ships with `Restart=no`), and a [sandbox](#sandbox) that limits what it can do.
 *   **Use** six working (as of December 2026) NTS servers, defined in `/home/pi/.firewalla/config/ntpd-rs.env`.
 
 Every step is idempotent: re-running only rewrites files whose content changed, and only restarts ntpd-rs when its configuration changed or it isn't running. An interrupted run is safe too -- see [Interrupted Runs](#interrupted-runs--safe-writes).
@@ -487,6 +487,14 @@ Every package change goes through Firewalla's own `/home/pi/firewalla/scripts/ap
 
 Once ntpd-rs is installed **and running**, the script stops and masks `chrony`, `ntp`, `ntpdate`, `ntpsec` and `systemd-timesyncd`, then purges whichever of `chrony`, `ntp`, `ntpdate` and `ntpsec` are actually installed, in a single `apt-get.sh` call (leftover config files are left alone). It first asks apt, through `apt-get.sh` (a dry run, `-s`), what that purge would remove; if it would also remove any other package (something that depends on one of them), the purge is skipped with a warning naming those packages. Masking is what keeps these services off; the purge is cleanup, so if a package won't purge the script just logs a warning. A purge that was skipped or failed is remembered (`/var/lib/ntpd-rs/purge-skipped`) and not retried -- along with the `apt-get update` that `apt-get.sh` runs first -- until those packages' versions change. It also places an apt preferences pin (`/etc/apt/preferences.d/block-ntp`) to block those packages from being reinstalled by future updates. `systemd-timesyncd` is only masked, never purged, so [Rollback](#rollback-emergency-revert) can restore it without network access.
 
+### Sandbox
+
+ntpd-rs answers packets from your whole LAN and from servers on the internet. The upstream 1.x service already runs as an unprivileged user; the script adds a second drop-in, `10-sandbox.conf`, so that a flaw in ntpd-rs would give an intruder a process that can set the clock and use port 123, but not gain privileges, write to `/usr`, `/boot` or `/etc`, see `/home` or other processes, load kernel modules or open raw sockets. The settings follow the hardened unit upstream ships with its 2.x beta.
+
+*   Look at it with `systemd-analyze security ntpd-rs`.
+*   To change a setting, put it in your own drop-in, e.g. `/etc/systemd/system/ntpd-rs.service.d/local.conf`; it is read later and wins. (`/etc` is reset at reboot on a Firewalla, so write it from a script in `post_main.d`.)
+*   If ntpd-rs doesn't start with the sandbox on your box but does without, the script removes it, logs a warning and doesn't try the same one again (`/var/lib/ntpd-rs/sandbox-skipped`).
+
 ### Hosts File Fix
 
 Firewalla's sandbox may block ntpd-rs (which runs as the unprivileged `ntpd-rs` user) from accessing local DNS early in boot. To bypass this, the script inserts a marked block in `/etc/hosts`, generated from the `hostname:ip` server entries in `/home/pi/.firewalla/config/ntpd-rs.env` (unpinned `hostname` entries and pools are left out):
@@ -581,7 +589,7 @@ This, without needing internet access and in this order:
 
 *   renames the script in `post_main.d` to `install_and_enforce_ntpd-rs.sh.disabled` (and any other copy of it there) so Firewalla stops running it,
 *   removes all NTP intercept rules (IPv4 and IPv6) and the saved copies that ntpd-rs reloads on start -- before ntpd-rs stops, so LAN clients are never redirected to a server that isn't running,
-*   stops and disables ntpd-rs and removes the systemd override this script added (other drop-ins in that directory are kept),
+*   stops and disables ntpd-rs and removes the two systemd drop-ins this script added (other drop-ins in that directory are kept),
 *   removes the `/etc/hosts` block and the apt pin, and unmasks the competing services,
 *   re-enables and starts `systemd-timesyncd`.
 
@@ -602,7 +610,7 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
     sudo FIREWALLA_HOME=/home/pi/firewalla /home/pi/firewalla/scripts/apt-get.sh purge -y ntpd-rs
 
     # 3. Delete the remaining files and directories
-    #    (the rollback already removed the systemd override)
+    #    (the rollback already removed the systemd drop-ins)
     sudo rm -rf /etc/ntpd-rs \
                 /var/lib/ntpd-rs
     sudo rm -f /home/pi/.firewalla/config/ntpd-rs.env \
@@ -634,7 +642,7 @@ Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` (and the `--fix` bac
 
     sudo tests/run-tests.sh
 
-GitHub Actions runs `shellcheck` and these tests on Ubuntu 22.04 (Firewalla's base) and 24.04 for every pull request.
+GitHub Actions runs `shellcheck` and these tests on Ubuntu 22.04 (Firewalla's base) and 24.04 for every pull request. It also runs `tests/service-smoke.sh`, which installs the real ntpd-rs on an Ubuntu 22.04 VM and checks that it starts in its sandbox, answers clients and can still set the clock.
 
 The `iptables` tests are skipped where the `nat` table isn't available.
 

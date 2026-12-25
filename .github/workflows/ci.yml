@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: shellcheck --severity=style ./*.sh tests/*.sh
@@ -36,7 +36,7 @@ jobs:
       image: ubuntu:${{ matrix.ubuntu }}
       options: --privileged   # iptables tests; the container has its own network namespace
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install what a Firewalla has
@@ -50,3 +50,14 @@ jobs:
           # The intercept tests skip themselves when iptables is unusable; here that is a failure.
           grep -q ', 0 skipped$' /tmp/out
         shell: bash
+
+  # The real daemon under the real systemd of Firewalla's base release.
+  service:
+    name: ntpd-rs in its sandbox
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo tests/service-smoke.sh --modify-this-system
