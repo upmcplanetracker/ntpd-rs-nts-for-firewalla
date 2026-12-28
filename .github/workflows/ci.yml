@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+# No "uses:" in here. This repository allows no actions from outside, and with one in the file
+# GitHub refuses the whole run ("startup failure"), so plain git does the checkout.
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -17,9 +20,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Check out
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - run: shellcheck --severity=style ./*.sh tests/*.sh
       - name: The env file shipped in the repo parses
         run: bash -n ntpd-rs.env
@@ -36,13 +42,16 @@ jobs:
       image: ubuntu:${{ matrix.ubuntu }}
       options: --privileged   # iptables tests; the container has its own network namespace
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install what a Firewalla has
+      - name: Install git and what a Firewalla has
         run: >-
           apt-get update -qq && apt-get install -y -qq --no-install-recommends
-          iptables iproute2 jq openssl dnsutils procps
+          iptables iproute2 jq openssl dnsutils procps git ca-certificates
+      - name: Check out
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - name: Run tests
         run: |
           set -o pipefail
@@ -57,7 +66,10 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Check out
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
       - run: sudo tests/service-smoke.sh --modify-this-system
