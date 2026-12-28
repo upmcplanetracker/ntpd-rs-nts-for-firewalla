@@ -41,7 +41,10 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 deb="${WORK_DIR}/ntpd-rs.deb"
 url="$(official_package_url "$DEFAULT_NTPD_RS_VERSION")"
-download_file "$url" "$deb" && verify_package "$deb" "$url" && dpkg -i "$deb" >/dev/null || exit 1
+# apt, not dpkg: like the installer, it removes the time service the package conflicts with (GitHub's
+# runners come with chrony).
+download_file "$url" "$deb" && verify_package "$deb" "$url" \
+    && apt-get install -y -qq --no-install-recommends "$deb" >/dev/null || exit 1
 NTPD_SERVICE="$(find_ntpd_service_name)"
 
 cat > "$NTPD_CONFIG" <<EOF
