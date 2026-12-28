@@ -59,8 +59,10 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 ## Related Firewalla repos
 
+- [Dashboard and editor for this setup, in the terminal or browser](https://github.com/upmcplanetracker/firewalla-nts-top)
 - [Configuring Unbound on Firewalla to use DNS-over-TLS](https://github.com/upmcplanetracker/firewalla-unbound-DoT-config)
-- [Adding huge blocklists to Firewalla via Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists)
+- [Adding huge blocklists to Firewalla via Unbound](https://github.com/upmcplanetracker/firewalla-huge-blocklists) and a [dashboard of what they block](https://github.com/upmcplanetracker/firewalla-unbound-blocktop)
+- [Modern-only SSH crypto on Firewalla](https://github.com/upmcplanetracker/firewalla-ssh-hardening)
 
 ## Hobby project
 
