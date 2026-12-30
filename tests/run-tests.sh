@@ -1004,6 +1004,7 @@ t_machine_interface() (
     check "status: wrote no log file" [ ! -e "$LOG_FILE" ]
     check_eq "status: env not legacy" false "$(jq -r .env.legacy <<<"$out")"
     check "status: lists its features" jqq '.features | index("lock-wait") and index("last-install")' <<<"$out"
+    check_eq "status: script version" "$SCRIPT_VERSION" "$(jq -r .script_version <<<"$out")"
     check_eq "status: no last install yet" null "$(jq -c .last_install <<<"$out")"
     printf '{"api":1,"started":1,"rc":0}\n' > "$LAST_INSTALL_FILE"
     check_eq "status: last install passed on" 0 "$(jq -r .last_install.rc <<<"$(mode_status 2>/dev/null)")"
@@ -1134,6 +1135,10 @@ t_machine_args() (
     check_fails "--lock-wait rejects > 3600" main --update-config --lock-wait 3601
     check_fails "--lock-wait not with --status" main --status --json --lock-wait 5
     check_fails "--lock-wait not with --validate" main --validate --env /x --json --lock-wait 5
+    check_fails "--lock-wait not with a plain --verify-sources" main --verify-sources --lock-wait 5
+    check_eq "--lock-wait with --verify-sources --fix" "fix=1 wait=5" \
+        "$( { mode_verify_sources() { echo "fix=$1 wait=$LOCK_WAIT_SECONDS"; }; protect_output() { :; }; main --verify-sources --fix --lock-wait 5; } 2>/dev/null )"
+    check_eq "--version" "${CANONICAL_NAME} ${SCRIPT_VERSION}" "$(main --version)"
 )
 
 t_lock_wait() (

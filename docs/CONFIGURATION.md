@@ -14,7 +14,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 > 
 > **ntpd-rs 1.x ONLY.** Upstream ntpd-rs has been renamed **Statime**, and its 2.x releases use a completely different configuration format. This script installs **ntpd-rs 1.9.0** by default and refuses any 2.x package.
 > 
-> **PLEASE READ THIS ENTIRE README** to understand what you're getting into **and how to revert** if needed.
+> **PLEASE READ THIS ENTIRE PAGE** to understand what you're getting into **and how to revert** if needed.
 > 
 > **NTP INTERCEPT STILL APPLIES.** Clients on your LAN behind NTP intercept must still use **plain NTP** (not NTS) because only plain NTP is redirected to the Firewalla. If you have devices with NTS-capable clients (like Chrony with NTS enabled) behind NTP intercept on your LAN, they will fail to sync unless you either:
 > 
@@ -570,9 +570,9 @@ For tools that manage the box over SSH, such as [firewalla-nts-top](https://gith
 | `sudo SCRIPT --status --json` | Prints the state of the setup: package and service, the env file (path, sha256, whether it loads, errors and the parsed settings), whether the live env file is the one last applied, the intercept chains with their packet counts, the hosts block and any competing time service that is running. Changes nothing, takes no lock, writes no log line. |
 | `sudo SCRIPT --validate --env FILE --json` | Runs the normal env-file checks on a copy of `FILE` and prints `{"ok": ..., "errors": [...], "warnings": [...], "config": {...}}`. `FILE` must be an absolute path to a regular file (not a symlink) of at most 256 KiB. Changes nothing. |
 | `sudo SCRIPT --install-env FILE --expect-sha SHA [--apply]` | Validates `FILE`, then replaces `ntpd-rs.env` with it only if the live file still has the sha256 `SHA` (`none` if there is no live file). A backup `ntpd-rs.env.bak-YYYYMMDD-HHMMSS` is kept next to it, as with `--verify-sources --fix` (newest 7 kept). With `--apply` it then applies the file like `--update-config`. Prints `{"installed": true, "changed": ..., "backup": ...}` before the apply starts. |
-| `--lock-wait SECONDS` | With any mode that changes something: wait at most this long (0-3600, `0` = not at all) for another run of the script instead of the default 15 minutes. |
+| `--lock-wait SECONDS` | With any mode that changes something (`--verify-sources` only together with `--fix` or `--refresh`): wait at most this long (0-3600, `0` = not at all) for another run of the script instead of the default 15 minutes. |
 
-`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
+`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `script_version` is the version of the script (since 2.3.4; also `--version`), `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
 
 `--install-env` writes its outcome to `/var/lib/ntpd-rs/last-install.json` however it ends -- refused (also when it gave up waiting for another run), installed, or installed with a failed apply -- with `installed`, `changed`, `backup`, `apply`, `rc` and the live file's `env_sha256`. A tool that lost its connection can read it back through `--status`.
 
