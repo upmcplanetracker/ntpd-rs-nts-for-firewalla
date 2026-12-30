@@ -651,6 +651,8 @@ Note: this removes `/home/pi/.firewalla/config/ntpd-rs.env` (and the `--fix` bac
 
 GitHub Actions runs `shellcheck` and these tests on Ubuntu 22.04 (Firewalla's base) and 24.04 for every pull request. It also runs `tests/service-smoke.sh`, which installs the real ntpd-rs on an Ubuntu 22.04 VM and checks that it starts in its sandbox, answers clients and can still set the clock.
 
+A separate workflow runs [Trivy](https://github.com/aquasecurity/trivy) on every pull request, every push to `main` and weekly, looking for committed secrets and vulnerable dependencies.
+
 The `iptables` tests are skipped where the `nat` table isn't available.
 
 * * *

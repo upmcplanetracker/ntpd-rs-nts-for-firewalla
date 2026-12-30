@@ -1,6 +1,8 @@
 name: Trivy
 
-# Created by harden-github, trigger: push weekly
+# Created by harden-github, trigger: push weekly. Edited by hand since:
+# no "uses:" in here, for the reason given in ci.yml. Plain git does the checkout, and Trivy is
+# the release binary, pinned by version and SHA-256.
 on:
   pull_request:
   push:
@@ -20,16 +22,25 @@ jobs:
   files:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # Dependabot can't bump these: change both together. The hash is the "Linux-64bit.tar.gz"
+      # line of trivy_<version>_checksums.txt in the Trivy release.
+      TRIVY_VERSION: "0.77.0"
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Check out
+        run: |
+          git config --global --add safe.directory "$PWD"
+          git init -q .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+      - name: Install Trivy (checksum-verified)
+        run: |
+          curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/trivy.tar.gz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP" trivy
       - name: Dependencies with fixable high or critical vulnerabilities, committed secrets
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: .
-          scanners: vuln,secret
-          severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
+        run: >-
+          "$RUNNER_TEMP/trivy" fs --scanners vuln,secret --severity HIGH,CRITICAL
+          --ignore-unfixed --exit-code 1 .
