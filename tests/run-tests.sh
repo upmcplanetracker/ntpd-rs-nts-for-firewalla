@@ -1662,7 +1662,7 @@ t_self_update() (
     github_api() {
         case "$1" in
             releases/latest) printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "n"\n}\n' "$TAG" ;;
-            contents/*ref=v99.0.1) printf '{\n  "name": "s",\n  "sha": "%s",\n  "size": 1\n}\n' "$SHA" ;;
+            contents/*ref=v99.0.1) printf '{"name":"s","sha":"%s","size":1}' "$SHA" ;;
             *) return 1 ;;
         esac
     }

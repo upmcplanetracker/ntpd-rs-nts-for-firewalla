@@ -484,7 +484,7 @@ To update this script itself:
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --self-update
     sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
 
-The first command replaces it with the newest release, if there is one: the download has to match GitHub's checksum for that release, be valid bash and carry the right version. The old version stays next to it as `install_and_enforce_ntpd-rs.sh.previous`. The second one applies it. Nothing updates by itself. (Versions before 2.4.0 don't have `--self-update`; use the commands under [Installation](#installation).)
+The first command replaces it with the newest release, if there is one: the download has to match GitHub's checksum for that release, be valid bash and carry the right version. The old version stays next to it as `install_and_enforce_ntpd-rs.sh.previous`. The second one applies it. Nothing updates by itself. (Versions before 2.4.1 don't have `--self-update`; use the commands under [Installation](#installation).)
 
 To upgrade ntpd-rs, change `NTPD_RS_VERSION` in `/home/pi/.firewalla/config/ntpd-rs.env` (1.x only) and run the script once without arguments.
 
