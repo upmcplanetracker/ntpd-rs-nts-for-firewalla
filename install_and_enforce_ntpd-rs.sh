@@ -13,6 +13,7 @@
 # Modes:
 #   (default)          install/upgrade if needed, apply config, enforce rules
 #   --update-config    re-apply ntpd-rs.env without touching the package
+#   --verify-sources   check the NTS servers; --fix or --refresh also corrects them
 #   --rollback         undo everything and hand time sync back to the OS
 #
 # For tools that manage the box over SSH (JSON on stdout; see --help):
@@ -34,6 +35,7 @@ export LC_ALL=C
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
+SCRIPT_VERSION="2.3.4"   # same as the release tag
 CANONICAL_NAME="install_and_enforce_ntpd-rs.sh"
 
 # Firewalla reverts changes to the base OS (including /etc) at every reboot;
@@ -305,6 +307,7 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refres
        sudo ${SCRIPT_PATH} --validate --env FILE --json
        sudo ${SCRIPT_PATH} --install-env FILE --expect-sha SHA|none [--apply]
        (any mode that changes something also takes [--lock-wait SECONDS])
+       ${SCRIPT_PATH} --version
 
   (no options)      Install ntpd-rs if needed, apply ${ENV_FILE}, enforce NTP intercept.
                     The package comes from NTPD_RS_VERSION / NTPD_RS_DEB_URL in ${ENV_FILE};
@@ -345,6 +348,7 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refres
   --lock-wait SECONDS
                     How long to wait for another run of this script (default ${LOCK_WAIT_SECONDS};
                     0 = fail at once). For tools that would rather retry than wait.
+  --version         Print the version of this script (${SCRIPT_VERSION}).
   -h, --help        Show this help.
 
 Only ntpd-rs 1.x is supported. ntpd-rs 2.x (renamed "Statime") uses an incompatible
@@ -3000,7 +3004,8 @@ mode_status() {
         if $SYSTEMCTL is-active --quiet "$s" 2>/dev/null; then competing+=("$s"); fi
     done
 
-    printf '{"api":%s,"now":%s,"script":%s,' "$SCRIPT_API" "$(date +%s)" "$(json_str "$SCRIPT_PATH")"
+    printf '{"api":%s,"now":%s,"script":%s,"script_version":%s,' "$SCRIPT_API" "$(date +%s)" \
+        "$(json_str "$SCRIPT_PATH")" "$(json_str "$SCRIPT_VERSION")"
     printf '"package":{"installed":%s,"version":%s},' "$installed" "$(json_str "$(installed_version)")"
     printf '"daemon":{"kind":"ntpd-rs","unit":%s,"active":%s,"enabled":%s,"age_s":%s,"config":%s},' \
         "$(json_str "$svc")" "$active" "$enabled" "$age" "$(json_str "$NTPD_CONFIG")"
@@ -3095,6 +3100,7 @@ main() {
         shift
         case "$arg" in
             -h|--help)        usage; exit 0 ;;
+            --version)        echo "${CANONICAL_NAME} ${SCRIPT_VERSION}"; exit 0 ;;
             --update-config)  set_mode update ;;
             --verify-sources) set_mode verify ;;
             --fix)            fix=1 ;;
@@ -3159,8 +3165,8 @@ main() {
     if [ -n "$lock_wait" ]; then
         [[ "$lock_wait" =~ ^[0-9]{1,4}$ ]] && [ "$lock_wait" -le 3600 ] \
             || die "--lock-wait needs whole seconds from 0 to 3600."
-        case "$mode" in
-            status|validate|verify) die "--lock-wait is only valid with modes that take the lock." ;;
+        case "${mode}${fix}" in    # --verify-sources takes the lock only to correct something
+            status*|validate*|verify0) die "--lock-wait is only valid with modes that take the lock." ;;
         esac
         LOCK_WAIT_SECONDS="$((10#$lock_wait))"
     fi
