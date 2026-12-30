@@ -1650,6 +1650,7 @@ EOF
 
 t_self_update() (
     setup
+    stub_notify_curl    # only has to exist: github_api and download_file are replaced below
     SCRIPT_PATH="${POST_MAIN_DIR}/install_and_enforce_ntpd-rs.sh"
     printf '#!/bin/bash\nSCRIPT_VERSION="%s"\n' "$SCRIPT_VERSION" > "$SCRIPT_PATH"
     chmod 750 "$SCRIPT_PATH"
