@@ -37,7 +37,7 @@ export LC_ALL=C
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
-SCRIPT_VERSION="2.4.0"   # same as the release tag
+SCRIPT_VERSION="2.4.1"   # same as the release tag
 CANONICAL_NAME="install_and_enforce_ntpd-rs.sh"
 PROJECT="upmcplanetracker/ntpd-rs-nts-for-firewalla"
 
@@ -3047,8 +3047,10 @@ mode_self_update() {
     command -v curl &>/dev/null || die "curl is needed for --self-update."
     [ ! -e "${SCRIPT_PATH%/*}/.git" ] || die "${SCRIPT_PATH} is part of a git checkout; update it with git pull."
     json="$(github_api releases/latest)" || die "Could not ask GitHub for the newest release. Try again later."
-    tag="$(sed -nE 's/^ *"tag_name": *"(v[0-9]{1,4}(\.[0-9]{1,4}){2})".*/\1/p' <<<"$json" | head -n 1)"
-    [ -n "$tag" ] || die "GitHub's answer about the newest release has no version in it."
+    # GitHub sends the JSON on one line or on many, depending on who asks.
+    [[ "$json" =~ \"tag_name\":\ *\"(v[0-9]{1,4}(\.[0-9]{1,4}){2})\" ]] \
+        || die "GitHub's answer about the newest release has no version in it."
+    tag="${BASH_REMATCH[1]}"
     version="${tag#v}"
     if ! newer_version "$version" "$SCRIPT_VERSION"; then
         log "This is ${SCRIPT_VERSION}; the newest release is ${version}. Nothing to do."
@@ -3056,7 +3058,7 @@ mode_self_update() {
     fi
     log "Updating from ${SCRIPT_VERSION} to ${version}. What is new: https://github.com/${PROJECT}/releases/tag/${tag}"
     json="$(github_api "contents/${CANONICAL_NAME}?ref=${tag}")" || die "Could not get the checksum of version ${version}. Try again later."
-    sha="$(sed -nE 's/^ *"sha": *"([0-9a-f]{40})".*/\1/p' <<<"$json" | head -n 1)"
+    if [[ "$json" =~ \"sha\":\ *\"([0-9a-f]{40})\" ]]; then sha="${BASH_REMATCH[1]}"; else sha=""; fi
     ensure_work_dir
     new="${WORK_DIR}/new-version"
     download_file "https://raw.githubusercontent.com/${PROJECT}/${tag}/${CANONICAL_NAME}" "$new" \
