@@ -246,7 +246,25 @@ Only entries inside `NTPD_RS_NTS_SERVERS=( ... )` are edited; pools, comments an
 
 If **every** server and pool fails, `--fix` refuses to change anything: that almost always means the Firewalla's internet or DNS is down, not that all the servers died at once.
 
-The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings. The check itself doesn't block other runs of the script (it only reads); `--fix` waits for any other run to finish before it changes anything.
+The check never runs at boot and never rewrites the file on its own; manual install runs only print warnings, and the [scheduled check](#a-monthly-check-with-an-alert) only sends an alert. The check itself doesn't block other runs of the script (it only reads); `--fix` waits for any other run to finish before it changes anything.
+
+### A monthly check with an alert
+
+ntpd-rs keeps going as long as three servers agree, so you don't notice when one after another disappears. This checks them on the 3rd of every month at 05:23 and tells you:
+
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --install-cron
+
+Alerts go to an [ntfy](https://ntfy.sh/) topic or a webhook. If you already use alerts in [firewalla-huge-blocklists](https://github.com/upmcplanetracker/firewalla-huge-blocklists), its `blocklists-notify.conf` is used and there is nothing to set up. Otherwise create `/home/pi/.firewalla/config/ntpd-rs-notify.conf` (`chmod 600`, an ntfy topic works like a password):
+
+    NOTIFY_URL=https://ntfy.sh/your-topic
+
+`NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`. Try it with `--test-notify`.
+
+*   A server that fails is tested again 30 minutes later. Only what fails both times is reported (`STALE`, `DEAD` or a pool that `FAIL`s), as well as a check that could not run at all.
+*   It changes nothing. Fix it yourself with `--verify-sources --fix`.
+*   Another time: `--install-cron "23 5 * * 1"` (every Monday; minute, hour, day, month, weekday, in numbers). `--remove-cron` turns it off, and so does `--rollback`.
+*   The entry is in `/home/pi/.firewalla/config/user_crontab`, which survives reboots and Firewalla updates. Your other entries there stay as they are.
+*   `--verify-sources --notify` runs the same check now.
 
 * * *
 
@@ -455,11 +473,18 @@ The script lives in **/home/pi/.firewalla/config/post_main.d/**, Firewalla's nat
 *   It is **native to Firewalla** -- no custom boot units to maintain.
 *   It **self-heals** on every invocation: re-applies the intercept rules, checks daemon health, and restarts ntpd-rs if needed.
 
-The script does **not** run on a timer. Between runs, the systemd override (`Restart=on-failure`) restarts ntpd-rs if it crashes.
+The script does **not** run on a timer, apart from the [monthly check](#a-monthly-check-with-an-alert) if you turn it on. Between runs, the systemd override (`Restart=on-failure`) restarts ntpd-rs if it crashes.
 
 LAN NTP is only redirected while ntpd-rs is actually running. The same override empties the intercept chain whenever ntpd-rs stops (a crash included) and reloads it from `/var/lib/ntpd-rs/intercept.v4` / `intercept.v6` (saved by the last run) when it starts again. A run that ends with ntpd-rs not running -- it won't start, the restart limit was reached, an upgrade failed halfway -- turns the intercept off and exits with an error, so LAN clients fall back to their own time servers instead of being sent to a dead daemon. On a fresh install that fails this way, `systemd-timesyncd` is started again so the Firewalla keeps its own time.
 
 Firewalla can start the script several times in a row (for example during an update). Runs take turns: a run waits up to 15 minutes for the previous one to finish, then gives up and logs an error. A manual run stops blocking the others once the system changes are done, before it checks your servers and waits for sync. If `--rollback` disables the script while another run is waiting its turn, that run exits without changing anything.
+
+To update this script itself:
+
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh --self-update
+    sudo /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh
+
+The first command replaces it with the newest release, if there is one: the download has to match GitHub's checksum for that release, be valid bash and carry the right version. The old version stays next to it as `install_and_enforce_ntpd-rs.sh.previous`. The second one applies it. Nothing updates by itself. (Versions before 2.4.0 don't have `--self-update`; use the commands under [Installation](#installation).)
 
 To upgrade ntpd-rs, change `NTPD_RS_VERSION` in `/home/pi/.firewalla/config/ntpd-rs.env` (1.x only) and run the script once without arguments.
 
@@ -572,7 +597,7 @@ For tools that manage the box over SSH, such as [firewalla-nts-top](https://gith
 | `sudo SCRIPT --install-env FILE --expect-sha SHA [--apply]` | Validates `FILE`, then replaces `ntpd-rs.env` with it only if the live file still has the sha256 `SHA` (`none` if there is no live file). A backup `ntpd-rs.env.bak-YYYYMMDD-HHMMSS` is kept next to it, as with `--verify-sources --fix` (newest 7 kept). With `--apply` it then applies the file like `--update-config`. Prints `{"installed": true, "changed": ..., "backup": ...}` before the apply starts. |
 | `--lock-wait SECONDS` | With any mode that changes something (`--verify-sources` only together with `--fix` or `--refresh`): wait at most this long (0-3600, `0` = not at all) for another run of the script instead of the default 15 minutes. |
 
-`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `script_version` is the version of the script (since 2.3.4; also `--version`), `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
+`--status` and `--validate` exit 0 whenever they printed the JSON; read `ok` and `errors` in it. The `api` field is `1` and only changes when a JSON shape changes incompatibly. New keys are only added: `script_version` is the version of the script (since 2.3.4; also `--version`), `features` lists optional extras (`lock-wait`, `last-install`, `protect-output`, `self-update`), `env.legacy` is `true` when the file in use is the old one Firewalla deletes at reboot, and `last_install` is the saved outcome of the last `--install-env` (or `null`).
 
 `--install-env` writes its outcome to `/var/lib/ntpd-rs/last-install.json` however it ends -- refused (also when it gave up waiting for another run), installed, or installed with a failed apply -- with `installed`, `changed`, `backup`, `apply`, `rc` and the live file's `env_sha256`. A tool that lost its connection can read it back through `--status`.
 
@@ -594,7 +619,7 @@ If time sync breaks and you need the stock behaviour back immediately:
 
 This, without needing internet access and in this order:
 
-*   renames the script in `post_main.d` to `install_and_enforce_ntpd-rs.sh.disabled` (and any other copy of it there) so Firewalla stops running it,
+*   renames the script in `post_main.d` to `install_and_enforce_ntpd-rs.sh.disabled` (and any other copy of it there) so Firewalla stops running it, and removes the monthly check,
 *   removes all NTP intercept rules (IPv4 and IPv6) and the saved copies that ntpd-rs reloads on start -- before ntpd-rs stops, so LAN clients are never redirected to a server that isn't running,
 *   stops and disables ntpd-rs and removes the two systemd drop-ins this script added (other drop-ins in that directory are kept),
 *   removes the `/etc/hosts` block and the apt pin, and unmasks the competing services,
@@ -625,13 +650,15 @@ To remove ntpd-rs completely, first run the rollback (it removes the rules, host
                /home/pi/.firewalla/config/ntpd-rs-url.conf \
                /home/pi/.firewalla/config/ntpd-rs-installed-url \
                /home/pi/.firewalla/config/ntpd-rs-ipv6-ula-prefix \
+               /home/pi/.firewalla/config/ntpd-rs-notify.conf \
                /etc/ntpd-rs.env \
                /etc/ntpd-rs-url.conf \
                /etc/ntpd-rs-interface.conf \
                /log/ntpd-rs-installer.log \
                /log/ntpd-rs-installer.log.1 \
                /log/ntpd-rs_latest.deb \
-               /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled
+               /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh.disabled \
+               /home/pi/.firewalla/config/post_main.d/install_and_enforce_ntpd-rs.sh.previous
     sudo systemctl daemon-reload
 
     # 4. Confirm stock time sync is running

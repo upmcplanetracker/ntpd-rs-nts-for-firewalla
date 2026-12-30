@@ -40,6 +40,8 @@ Then check it with `sudo ntp-ctl status`. Each source should show `[NTS]` and `N
 
 To let specific devices keep using NTS through the intercept (laptops running chrony or ntpd-rs with NTS, Ubuntu 25.10+), list their MAC addresses in `NTPD_RS_INTERCEPT_EXEMPT` in the env file and run `--update-config`; see [the docs](docs/CONFIGURATION.md#letting-nts-clients-use-nts-ntpd_rs_intercept_exempt).
 
+To be told when a time server is gone (checked once a month): `sudo ./install_and_enforce_ntpd-rs.sh --install-cron`, with [an ntfy topic for the alerts](docs/CONFIGURATION.md#a-monthly-check-with-an-alert). To update the script itself: `--self-update`.
+
 To undo everything at once: `sudo ./install_and_enforce_ntpd-rs.sh --rollback`. If the fixed IPv6 address the script adds (`NTPD_RS_IPV6_ULA_PREFIX="auto"`) ever seems to cause trouble, set it to `"off"` in the env file and run `--update-config`; see [IPv6](docs/CONFIGURATION.md#ipv6).
 
 ## Documentation

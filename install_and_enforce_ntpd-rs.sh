@@ -14,6 +14,8 @@
 #   (default)          install/upgrade if needed, apply config, enforce rules
 #   --update-config    re-apply ntpd-rs.env without touching the package
 #   --verify-sources   check the NTS servers; --fix or --refresh also corrects them
+#   --install-cron     check the NTS servers once a month, with an alert if one is gone
+#   --self-update      replace this script with its newest release
 #   --rollback         undo everything and hand time sync back to the OS
 #
 # For tools that manage the box over SSH (JSON on stdout; see --help):
@@ -35,8 +37,9 @@ export LC_ALL=C
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
-SCRIPT_VERSION="2.3.4"   # same as the release tag
+SCRIPT_VERSION="2.4.0"   # same as the release tag
 CANONICAL_NAME="install_and_enforce_ntpd-rs.sh"
+PROJECT="upmcplanetracker/ntpd-rs-nts-for-firewalla"
 
 # Firewalla reverts changes to the base OS (including /etc) at every reboot;
 # only /home/pi and packages installed via apt-get.sh persist. Anything the
@@ -170,10 +173,27 @@ APPLIED_ENV_FILE="${STATE_DIR}/applied-env.sha256"
 # failed apply), so a tool that lost its SSH connection can learn what happened.
 LAST_INSTALL_FILE="${STATE_DIR}/last-install.json"
 # Optional extras of the machine interface, listed in --status as "features".
-SCRIPT_FEATURES=(lock-wait last-install protect-output)
+SCRIPT_FEATURES=(lock-wait last-install protect-output self-update)
 # 1 with --refresh: --verify-sources also replaces pinned IPs that still work but
 # have left DNS.
 VERIFY_REFRESH=0
+
+# Alerts of the scheduled check (--verify-sources --notify). The first of these
+# files that exists is used; the second is the one of firewalla-huge-blocklists,
+# which has the same settings.
+NOTIFY_FILES=("${CONFIG_HOME}/ntpd-rs-notify.conf" "${CONFIG_HOME}/blocklists-notify.conf")
+# A server that fails is tested again after this long before anyone is told: a
+# monthly check must not raise an alarm over a server that is being restarted.
+NOTIFY_RECHECK_SECONDS=1800
+# Firewalla merges this file into pi's crontab at boot; entries made with
+# `crontab -e` are lost then.
+USER_CRONTAB="${CONFIG_HOME}/user_crontab"
+CRON_USER="pi"
+CRON_SCHEDULE_DEFAULT="23 5 3 * *"   # the 3rd of each month, 05:23
+CRON_TAG="# ntpd-rs-nts-for-firewalla"
+# 1 while --notify runs; cleanup then also reports a check that could not run.
+NOTIFY_FAILURE=0
+LAST_ERROR=""
 # Set while --install-env runs; read by cleanup to record its outcome.
 INSTALL_RECORD=""
 
@@ -235,6 +255,7 @@ relay_lines() {
 }
 
 die() {
+    LAST_ERROR="$*"
     log "ERROR: $*"
     exit 1
 }
@@ -256,6 +277,9 @@ cleanup() {
     if [ "$exit_code" -ne 0 ] && [ "$exit_code" -ne "$EXIT_SOURCES_NEED_FIX" ]; then
         log "Script exited with error code ${exit_code}."
         fail_open
+        if [ "$NOTIFY_FAILURE" -eq 1 ]; then
+            send_alert "Firewalla: could not check the time servers" "${LAST_ERROR:-It stopped with exit code ${exit_code}.} Log: ${LOG_FILE}" || true
+        fi
     fi
 }
 
@@ -302,7 +326,8 @@ rotate_log() {
 
 usage() {
     cat <<EOF
-Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refresh] | --rollback] [https-url-to-ntpd-rs-deb]
+Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refresh | --notify] | --rollback] [https-url-to-ntpd-rs-deb]
+       sudo ${SCRIPT_PATH} --install-cron ["M H DOM MON DOW"] | --remove-cron | --test-notify | --self-update
        sudo ${SCRIPT_PATH} --status --json
        sudo ${SCRIPT_PATH} --validate --env FILE --json
        sudo ${SCRIPT_PATH} --install-env FILE --expect-sha SHA|none [--apply]
@@ -330,6 +355,18 @@ Usage: sudo ${SCRIPT_PATH} [--update-config | --verify-sources [--fix | --refres
   --verify-sources --refresh
                     Like --fix, and also replaces pinned IPs that still work but that DNS no
                     longer lists for the name, with a listed one that passes the check.
+  --verify-sources --notify
+                    For the scheduled check: a server that fails is tested again after
+                    $((NOTIFY_RECHECK_SECONDS / 60)) minutes, and what still fails is sent as an alert. Changes nothing.
+                    Settings (NOTIFY_URL=https://ntfy.sh/your-topic) are in
+                    ${NOTIFY_FILES[0]}.
+  --install-cron ["M H DOM MON DOW"]
+                    Run that check regularly (default "${CRON_SCHEDULE_DEFAULT}": once a month).
+  --remove-cron     Stop the scheduled check.
+  --test-notify     Send a test alert.
+  --self-update     Replace this script with its newest release from GitHub, after checking the
+                    download. The old one is kept as ${SCRIPT_PATH}.previous.
+                    Run the script without options afterwards to apply the new version.
   --rollback        Emergency revert: disable this script in post_main.d, remove intercept
                     rules, stop ntpd-rs, remove hosts pins and apt pin, restore
                     systemd-timesyncd. Every step is tried; exits 1 if any failed.
@@ -2614,6 +2651,8 @@ remove_leftovers() {
                  -regex '.*/ntpd-rs-installer\.[A-Za-z0-9]{6}' -print0 2>/dev/null)
     re='.*/\.(ntpd-rs\.env|ntpd-rs-installed-url|ntpd-rs-ipv6-ula-prefix)\.[A-Za-z0-9]{6}'
     find "$CONFIG_HOME" -maxdepth 1 -type f -regextype posix-extended -regex "$re" -delete 2>/dev/null || true
+    find "${SCRIPT_PATH%/*}" -maxdepth 1 -type f -regextype posix-extended \
+        -regex '.*/\.nts-update\.[A-Za-z0-9]{6}' -delete 2>/dev/null || true
 }
 
 # The slow, read-only parts of interactive runs (server checks, waiting for
@@ -2779,7 +2818,7 @@ mode_rollback() {
     # Order matters: the hook goes first so a boot or Firewalla service restart
     # can't re-install mid-rollback, and the intercept rules go before ntpd-rs
     # stops so LAN NTP is never redirected to a daemon that isn't running.
-    for step in disable_hooks remove_intercept_rules stop_ntpd_service \
+    for step in disable_hooks remove_cron remove_intercept_rules stop_ntpd_service \
                 remove_static_ula remove_hosts_block unmask_competing_services restore_timesyncd; do
         "$step" || failed+=("$step")
     done
@@ -2789,6 +2828,253 @@ mode_rollback() {
     fi
     log "Removed NTP intercept rules, hosts pins and apt pin; ntpd-rs stopped."
     log "Rollback complete. ntpd-rs is still installed but stopped; see docs/CONFIGURATION.md to uninstall."
+}
+
+# ─────────────────── SCHEDULED CHECK & ALERTS ──────────────────────
+
+# Reads the alert settings from the first file in NOTIFY_FILES that exists. It is
+# parsed, never executed: pi can write it and this script runs as root. Returns
+# 1 with NOTIFY_PROBLEM set if there are no usable settings.
+load_notify() {
+    local file="" f line key value
+    NOTIFY_URL="" NOTIFY_KIND="ntfy" NOTIFY_TOKEN="" NOTIFY_PROBLEM=""
+    for f in "${NOTIFY_FILES[@]}"; do
+        [ ! -f "$f" ] || { file="$f"; break; }
+    done
+    if [ -z "$file" ]; then
+        NOTIFY_PROBLEM="there is no ${NOTIFY_FILES[0]} with NOTIFY_URL=https://ntfy.sh/your-topic"
+        return 1
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ "$line" =~ ^[[:space:]]*([A-Z_]+)[[:space:]]*=[[:space:]]*(.*[^[:space:]])[[:space:]]*$ ]] || continue
+        key="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        if [[ "$value" =~ ^\"(.*)\"$ || "$value" =~ ^\'(.*)\'$ ]]; then value="${BASH_REMATCH[1]}"; fi
+        case "$key" in
+            NOTIFY_URL)   NOTIFY_URL="$value" ;;
+            NOTIFY_KIND)  NOTIFY_KIND="$value" ;;
+            NOTIFY_TOKEN) NOTIFY_TOKEN="$value" ;;
+        esac
+    done < "$file"
+    if [[ ! "$NOTIFY_URL" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
+        NOTIFY_PROBLEM="NOTIFY_URL in ${file} must be an http(s) address such as https://ntfy.sh/your-topic"
+    elif [ "$NOTIFY_KIND" != "ntfy" ] && [ "$NOTIFY_KIND" != "webhook" ]; then
+        NOTIFY_PROBLEM="NOTIFY_KIND in ${file} must be ntfy or webhook"
+    elif [[ ! "$NOTIFY_TOKEN" =~ ^[A-Za-z0-9._~+/=-]{0,512}$ ]]; then
+        NOTIFY_PROBLEM="NOTIFY_TOKEN in ${file} has characters a token can't have"
+    fi
+    [ -z "$NOTIFY_PROBLEM" ]
+}
+
+# send_alert TITLE MESSAGE: up to three tries. curl gets everything on stdin,
+# since every user of the box can read a command line; its config file quotes
+# strings like JSON does. Only the server is logged: whoever knows an ntfy topic
+# can read it.
+send_alert() {
+    local title="$1" message="$2" body out code try server
+    local -a headers=()
+    if ! load_notify; then
+        log "WARNING: no alert sent: ${NOTIFY_PROBLEM}."
+        return 1
+    fi
+    server="$(sed -E 's#^(https?://[^/]+).*#\1#' <<<"$NOTIFY_URL")"
+    if [ "$NOTIFY_KIND" = "ntfy" ]; then
+        headers=("Title: ${title}" "Tags: warning" "Content-Type: text/plain; charset=utf-8")
+        body="$message"
+    else
+        headers=("Content-Type: application/json")
+        body="{\"key\":\"nts_sources\",\"title\":$(json_str "$title"),\"message\":$(json_str "$message"),\"state\":\"firing\",\"source\":\"${CANONICAL_NAME}\"}"
+    fi
+    [ -z "$NOTIFY_TOKEN" ] || headers+=("Authorization: Bearer ${NOTIFY_TOKEN}")
+    for try in 1 2 3; do
+        [ "$try" -eq 1 ] || sleep 5
+        # -q: a ~/.curlrc must not make it follow redirects, which would take the token along.
+        out="$({
+            printf 'url = %s\n' "$(json_str "$NOTIFY_URL")"
+            for code in "${headers[@]}"; do printf 'header = %s\n' "$(json_str "$code")"; done
+            printf 'data-raw = %s\n' "$(json_str "$body")"
+        } | curl -q -sSg --proto '=http,https' --connect-timeout 10 --max-time 20 -o /dev/null \
+            -w '\nhttp_code=%{http_code}\n' -K - 2>&1 9>&-)" || true
+        code="$(sed -n 's/^http_code=//p' <<<"$out")"
+        case "$code" in
+            2??) log "Alert sent to ${server}: ${title}"; return 0 ;;
+            4??) [ "$code" = 408 ] || [ "$code" = 429 ] || break ;;
+        esac
+    done
+    [ "${code:-000}" != "000" ] && code="HTTP ${code}" || code="$(sed -n '/^curl:/{p;q}' <<<"$out")"
+    log "WARNING: could not send an alert to ${server}: ${code:-curl failed}"
+    return 1
+}
+
+# The scheduled check: like --verify-sources, but it tells someone. What fails is
+# tested again later first, so only lasting problems are reported.
+mode_notify_check() {
+    local rc=0 out found
+    NOTIFY_FAILURE=1
+    load_env
+    ensure_work_dir
+    out="${WORK_DIR}/check.log"
+    verify_sources 2>"$out" || rc=$?
+    cat "$out" >&2
+    if [ "$rc" -eq "$EXIT_SOURCES_NEED_FIX" ]; then
+        log "Checking again in $((NOTIFY_RECHECK_SECONDS / 60)) minutes before sending an alert."
+        sleep "$NOTIFY_RECHECK_SECONDS"
+        rc=0
+        load_env    # it may have been edited meanwhile
+        verify_sources 2>"$out" || rc=$?
+        cat "$out" >&2
+    fi
+    case "$rc" in
+        0) return 0 ;;
+        2) LAST_ERROR="openssl is not installed."; exit 1 ;;
+    esac
+    found="$(sed -nE 's/^\[[^]]*\]   ((STALE|DEAD|FAIL) .*)$/\1/p' "$out" | tr -s ' ')"
+    send_alert "Firewalla: time servers need attention" "${found}
+${VERIFY_USABLE} of $(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} )) still work. To fix: sudo ${SCRIPT_PATH} --verify-sources --fix" || true
+    exit "$EXIT_SOURCES_NEED_FIX"
+}
+
+mode_test_notify() {
+    load_notify || die "Alerts are off: ${NOTIFY_PROBLEM}."
+    send_alert "Firewalla: test from ${CANONICAL_NAME}" "Alerts about the time servers work." \
+        || die "The test alert could not be sent (see above)."
+}
+
+# cron_field_ok FIELD LO HI: a list of *, N or N-M, where * and N-M may have a
+# /STEP. cron refuses a whole crontab for one bad line, and Firewalla merges
+# user_crontab into its own jobs at boot, so nothing doubtful gets in.
+cron_field_ok() {
+    local item range step a b
+    local -a items=()
+    [[ "$1" =~ ^[0-9*/,-]+$ && "$1" != ,* && "$1" != *, && "$1" != *,,* ]] || return 1
+    IFS=',' read -ra items <<<"$1"
+    for item in "${items[@]}"; do
+        [[ "$item" =~ ^(\*|[0-9]{1,2}(-[0-9]{1,2})?)(/([0-9]{1,2}))?$ ]] || return 1
+        range="${BASH_REMATCH[1]}"
+        step="${BASH_REMATCH[4]}"
+        if [ -n "$step" ]; then
+            [ "$((10#$step))" -gt 0 ] && [[ "$range" == "*" || "$range" == *-* ]] || return 1
+        fi
+        [ "$range" != "*" ] || continue
+        a=$((10#${range%%-*})) b=$((10#${range#*-}))
+        [ "$a" -ge "$2" ] && [ "$b" -le "$3" ] && [ "$a" -le "$b" ] || return 1
+    done
+}
+
+cron_schedule_ok() {
+    local -a f=()
+    [[ "$1" != *$'\n'* ]] || return 1
+    read -ra f <<<"$1"
+    [ "${#f[@]}" -eq 5 ] && cron_field_ok "${f[0]}" 0 59 && cron_field_ok "${f[1]}" 0 23 \
+        && cron_field_ok "${f[2]}" 1 31 && cron_field_ok "${f[3]}" 1 12 && cron_field_ok "${f[4]}" 0 7
+}
+
+# Copies stdin without this script's own entry. grep exit 1 only means that no
+# line was left; anything else would cut the other jobs short.
+filter_cron() {
+    local rc=0
+    grep -vF -- "$CRON_TAG" || rc=$?
+    [ "$rc" -le 1 ]
+}
+
+# set_cron [LINE]: this script's entry becomes LINE (none if empty), in
+# user_crontab, which survives reboots, and in pi's live crontab, so it counts
+# at once. Everything else in both stays as it is, or they are left alone.
+set_cron() {
+    local line="${1:-}" new current rc=0
+    if [ -n "$line" ] || grep -qF -- "$CRON_TAG" "$USER_CRONTAB" 2>/dev/null; then
+        new="$(mktemp "${USER_CRONTAB%/*}/.user_crontab.XXXXXX")" || return 1
+        TMP_FILES+=("$new")
+        { [ ! -f "$USER_CRONTAB" ] || filter_cron < "$USER_CRONTAB"; } > "$new" \
+            && { [ -z "$line" ] || printf '%s\n' "$line" >> "$new"; } \
+            && chmod 644 "$new" && sync "$new" || return 1
+        chown --reference="${USER_CRONTAB%/*}" "$new" 2>/dev/null || true
+        mv -f -- "$new" "$USER_CRONTAB" || return 1
+    fi
+    # "no crontab" is an empty one. Any other failure must not be taken for that:
+    # writing it back would wipe Firewalla's own jobs.
+    ensure_work_dir
+    current="${WORK_DIR}/crontab"
+    crontab -u "$CRON_USER" -l > "$current" 2>"${current}.err" || rc=$?
+    if [ "$rc" -ne 0 ] && ! grep -qi 'no crontab' "${current}.err"; then
+        log "WARNING: could not read ${CRON_USER}'s crontab; the change takes effect after the next reboot."
+        return 0
+    fi
+    [ -n "$line" ] || grep -qF -- "$CRON_TAG" "$current" || return 0
+    if ! { filter_cron < "$current" && { [ -z "$line" ] || printf '%s\n' "$line"; }; } > "${current}.new" \
+       || ! crontab -u "$CRON_USER" "${current}.new"; then
+        log "WARNING: could not change ${CRON_USER}'s crontab; the change takes effect after the next reboot."
+    fi
+}
+
+mode_install_cron() {
+    local schedule="$1"
+    cron_schedule_ok "$schedule" \
+        || die "Not a valid schedule: \"${schedule}\" (minute hour day month weekday, in numbers, e.g. \"${CRON_SCHEDULE_DEFAULT}\"). Nothing was changed."
+    [[ "$SCRIPT_PATH" =~ ^[A-Za-z0-9._/-]+$ ]] || die "Move the script to ${POST_MAIN_DIR} first (got ${SCRIPT_PATH})."
+    set_cron "${schedule} sudo ${SCRIPT_PATH} --verify-sources --notify >/dev/null 2>&1 ${CRON_TAG}" \
+        || die "Could not write ${USER_CRONTAB} (disk full?). It was left as it was."
+    log "The time servers are checked at \"${schedule}\" (minute hour day month weekday). Saved in ${USER_CRONTAB}."
+    load_notify || log "WARNING: no alerts yet: ${NOTIFY_PROBLEM}. Then try --test-notify."
+}
+
+remove_cron() {
+    set_cron || { log "ERROR: could not write ${USER_CRONTAB}."; return 1; }
+}
+
+# ─────────────────── SELF-UPDATE ──────────────────────
+
+# true if version $1 (such as 1.10.0) is higher than $2.
+newer_version() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
+}
+
+github_api() {
+    curl -fsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 60 \
+        -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/${PROJECT}/$1"
+}
+
+# git's checksum of a file, which GitHub's API gives for every file.
+blob_id() {
+    { printf 'blob %s\0' "$(stat -c '%s' "$1")"; cat -- "$1"; } | sha1sum | cut -d' ' -f1
+}
+
+# Replaces this script with its newest release (never what is on main). There is
+# a complete script in its place at every moment, and Firewalla only runs *.sh
+# in post_main.d, so neither the download nor the old version is ever started.
+mode_self_update() {
+    local json tag version sha new staged
+    command -v curl &>/dev/null || die "curl is needed for --self-update."
+    [ ! -e "${SCRIPT_PATH%/*}/.git" ] || die "${SCRIPT_PATH} is part of a git checkout; update it with git pull."
+    json="$(github_api releases/latest)" || die "Could not ask GitHub for the newest release. Try again later."
+    tag="$(sed -nE 's/^ *"tag_name": *"(v[0-9]{1,4}(\.[0-9]{1,4}){2})".*/\1/p' <<<"$json" | head -n 1)"
+    [ -n "$tag" ] || die "GitHub's answer about the newest release has no version in it."
+    version="${tag#v}"
+    if ! newer_version "$version" "$SCRIPT_VERSION"; then
+        log "This is ${SCRIPT_VERSION}; the newest release is ${version}. Nothing to do."
+        return 0
+    fi
+    log "Updating from ${SCRIPT_VERSION} to ${version}. What is new: https://github.com/${PROJECT}/releases/tag/${tag}"
+    json="$(github_api "contents/${CANONICAL_NAME}?ref=${tag}")" || die "Could not get the checksum of version ${version}. Try again later."
+    sha="$(sed -nE 's/^ *"sha": *"([0-9a-f]{40})".*/\1/p' <<<"$json" | head -n 1)"
+    ensure_work_dir
+    new="${WORK_DIR}/new-version"
+    download_file "https://raw.githubusercontent.com/${PROJECT}/${tag}/${CANONICAL_NAME}" "$new" \
+        || die "The download of version ${version} failed. Nothing was changed."
+    [ -n "$sha" ] && [ "$(blob_id "$new")" = "$sha" ] \
+        || die "The download of version ${version} does not match GitHub's checksum. Nothing was changed."
+    if ! bash -n "$new" 2>/dev/null || ! grep -qE "^SCRIPT_VERSION=\"${version//./\\.}\"" "$new"; then
+        die "Release ${version} does not contain a valid script. Nothing was changed."
+    fi
+    staged="$(mktemp "${SCRIPT_PATH%/*}/.nts-update.XXXXXX")" || die "Can't write to ${SCRIPT_PATH%/*}."
+    TMP_FILES+=("$staged")
+    # cp -p first, for the owner and mode of the old one.
+    if ! { cp -p -- "$SCRIPT_PATH" "$staged" && cat -- "$new" > "$staged" && sync "$staged" \
+           && cp -p -- "$SCRIPT_PATH" "${SCRIPT_PATH}.previous" && mv -f -- "$staged" "$SCRIPT_PATH"; }; then
+        die "Could not replace ${SCRIPT_PATH} (disk full?). It was not changed."
+    fi
+    log "Updated ${SCRIPT_PATH} to ${version}. The old version is ${SCRIPT_PATH}.previous."
+    log "To apply it now: sudo ${SCRIPT_PATH}. Otherwise Firewalla does that when it restarts its services."
 }
 
 # ─────────────────── MACHINE INTERFACE ──────────────────────
@@ -3090,9 +3376,9 @@ mode_install_env() {
 
 main() {
     local mode="enforce" cli_url="" fix=0 arg json=0 apply=0 env_arg="" install_arg="" expect=""
-    local lock_wait=""
+    local lock_wait="" notify=0 schedule="$CRON_SCHEDULE_DEFAULT"
     set_mode() {
-        [ "$mode" = "enforce" ] || die "Only one of --update-config, --verify-sources, --rollback, --status, --validate and --install-env may be given."
+        [ "$mode" = "enforce" ] || die "Only one of --update-config, --verify-sources, --install-cron, --remove-cron, --test-notify, --self-update, --rollback, --status, --validate and --install-env may be given."
         mode="$1"
     }
     while [ "$#" -gt 0 ]; do
@@ -3105,6 +3391,18 @@ main() {
             --verify-sources) set_mode verify ;;
             --fix)            fix=1 ;;
             --refresh)        fix=1; VERIFY_REFRESH=1 ;;
+            --notify)         notify=1 ;;
+            --install-cron)
+                set_mode install-cron
+                # A value of this option never starts with a dash or a letter.
+                if [ "$#" -gt 0 ] && [[ "$1" =~ ^[0-9*] ]]; then
+                    schedule="$1"
+                    shift
+                fi
+                ;;
+            --remove-cron)    set_mode remove-cron ;;
+            --test-notify)    set_mode test-notify ;;
+            --self-update)    set_mode self-update ;;
             --rollback)       set_mode rollback ;;
             --status)         set_mode status ;;
             --validate)       set_mode validate ;;
@@ -3144,6 +3442,9 @@ main() {
     if [ "$fix" -eq 1 ] && [ "$mode" != "verify" ]; then
         die "--fix and --refresh are only valid together with --verify-sources."
     fi
+    if [ "$notify" -eq 1 ] && [ "${mode}${fix}" != "verify0" ]; then
+        die "--notify is only valid with --verify-sources, without --fix or --refresh."
+    fi
     if [ "$json" -eq 1 ] && [ "$mode" != "status" ] && [ "$mode" != "validate" ]; then
         die "--json is only valid with --status or --validate."
     fi
@@ -3166,7 +3467,7 @@ main() {
         [[ "$lock_wait" =~ ^[0-9]{1,4}$ ]] && [ "$lock_wait" -le 3600 ] \
             || die "--lock-wait needs whole seconds from 0 to 3600."
         case "${mode}${fix}" in    # --verify-sources takes the lock only to correct something
-            status*|validate*|verify0) die "--lock-wait is only valid with modes that take the lock." ;;
+            status*|validate*|verify0|test-notify*) die "--lock-wait is only valid with modes that take the lock." ;;
         esac
         LOCK_WAIT_SECONDS="$((10#$lock_wait))"
     fi
@@ -3189,12 +3490,19 @@ main() {
     # Rotate under the lock: two runs rotating at once would replace .1 with
     # an almost empty log and lose the older history.
     [ "$mode" != "install-env" ] || begin_install_record "$install_arg" "$expect" "$apply"
-    [ "$mode" = "verify" ] || { acquire_lock "$mode"; remove_leftovers; rotate_log; }
+    case "$mode" in
+        verify|test-notify) ;;
+        *) acquire_lock "$mode"; remove_leftovers; rotate_log ;;
+    esac
     log "===== ntpd-rs enforcement (${mode}) started: ${SCRIPT_PATH}, interactive=${INTERACTIVE} ====="
     case "$mode" in
         enforce)     mode_enforce "$cli_url" ;;
         update)      mode_update_config ;;
-        verify)      mode_verify_sources "$fix" ;;
+        verify)      if [ "$notify" -eq 1 ]; then mode_notify_check; else mode_verify_sources "$fix"; fi ;;
+        install-cron) mode_install_cron "$schedule" ;;
+        remove-cron) remove_cron || exit 1; log "The scheduled check is off." ;;
+        test-notify) mode_test_notify ;;
+        self-update) mode_self_update ;;
         rollback)    mode_rollback ;;
         install-env) mode_install_env "$install_arg" "$expect" "$apply" ;;
     esac
