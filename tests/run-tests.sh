@@ -1517,6 +1517,202 @@ t_verify_leaves_log_alone() (
     check "no rotation without the lock" [ ! -e "${LOG_FILE}.1" ]
 )
 
+# Stub curl: notes its config (stdin) in ${T}/sent and answers with the codes in ${T}/codes.
+stub_notify_curl() {
+    mkdir -p "${T}/bin"
+    cat > "${T}/bin/curl" <<EOF
+#!/bin/bash
+cat >> "${T}/sent"
+printf '%s\n' "\$*" >> "${T}/curl-args"
+code="\$(head -n 1 "${T}/codes" 2>/dev/null)"
+sed -i 1d "${T}/codes" 2>/dev/null
+printf '\nhttp_code=%s\n' "\${code:-200}"
+EOF
+    chmod +x "${T}/bin/curl"
+    PATH="${T}/bin:$PATH"
+    sleep() { echo "$1" >> "${T}/slept"; }
+    NOTIFY_FILES=("${CONFIG_HOME}/ntpd-rs-notify.conf" "${CONFIG_HOME}/blocklists-notify.conf")
+}
+
+t_alerts() (
+    setup
+    stub_notify_curl
+    check_fails "no settings: nothing sent" send_alert title text
+    check "no settings: curl not started" [ ! -e "${T}/sent" ]
+    printf '# mine\nNOTIFY_URL = "https://ntfy.example/secret-topic"\nNOTIFY_COOLDOWN_HOURS=20\n' > "${NOTIFY_FILES[1]}"
+    check "settings of huge-blocklists are used" send_alert "A title" $'one "two"\nthree'
+    check "url, title and message sent" grep -qF 'url = "https://ntfy.example/secret-topic"' "${T}/sent"
+    check "message quoted" grep -qF 'data-raw = "one \"two\"\nthree"' "${T}/sent"
+    check_fails "the topic is not in the log" grep -rq secret-topic "$LOG_FILE"
+    check_fails "nor on the command line" grep -q secret-topic "${T}/curl-args"
+    printf 'NOTIFY_URL=https://hook.example/x\nNOTIFY_KIND=webhook\nNOTIFY_TOKEN=abc.def\n' > "${NOTIFY_FILES[0]}"
+    : > "${T}/sent"
+    printf '500\n200\n' > "${T}/codes"
+    check "own settings come first; a server error is tried again" send_alert "t" "m"
+    check_eq "two tries" 2 "$(grep -c '^url = "https://hook.example/x"' "${T}/sent")"
+    check "webhook JSON" grep -qF '\"title\":\"t\",\"message\":\"m\"' "${T}/sent"
+    check "token" grep -qF 'Authorization: Bearer abc.def' "${T}/sent"
+    : > "${T}/sent"
+    echo 403 > "${T}/codes"
+    check_fails "a refusal is an error" send_alert t m
+    check_eq "and not tried again" 1 "$(grep -c '^url' "${T}/sent")"
+    check "the log says why" grep -q 'could not send an alert to https://hook.example: HTTP 403' "$LOG_FILE"
+    # shellcheck disable=SC2016  # the point is that it is not expanded
+    printf 'NOTIFY_URL=$(touch %s/evil)\n' "$T" > "${NOTIFY_FILES[0]}"
+    check_fails "a bad URL is refused" send_alert t m
+    check "and never executed" [ ! -e "${T}/evil" ]
+)
+
+t_scheduled_check() (
+    setup
+    stub_notify_curl
+    write_env '  "a.example.org:192.0.2.1"
+  "b.example.org:192.0.2.2"
+  "c.example.org:192.0.2.3"'
+    echo 'NOTIFY_URL=https://ntfy.example/t' > "${NOTIFY_FILES[0]}"
+    check_resolver() { DNS_OK=1; }
+    have_dig() { return 0; }
+    resolve_host() { :; }
+    nts_ke_probe_once() {
+        PROBE_REASON="no response on 4460"
+        ! grep -qxF "$1" "${T}/down" 2>/dev/null
+    }
+    (mode_notify_check) >/dev/null 2>&1
+    check_eq "all fine: exit 0" 0 "$?"
+    check "all fine: no alert" [ ! -e "${T}/sent" ]
+    # Down at first, back at the second look.
+    echo 192.0.2.2 > "${T}/down"
+    (sleep() { rm "${T}/down"; }; mode_notify_check) >/dev/null 2>&1
+    check_eq "a server that comes back: exit 0" 0 "$?"
+    check "a server that comes back: no alert" [ ! -e "${T}/sent" ]
+    echo 192.0.2.2 > "${T}/down"
+    (mode_notify_check) >/dev/null 2>&1
+    check_eq "a dead server: exit code" "$EXIT_SOURCES_NEED_FIX" "$?"
+    check_eq "tested again after the wait" "$NOTIFY_RECHECK_SECONDS" "$(cat "${T}/slept")"
+    check "alert names it" grep -qF 'data-raw = "DEAD b.example.org 192.0.2.2 (no response on 4460; name does not resolve)\n2 of 3 still work.' "${T}/sent"
+    check_eq "one alert" 1 "$(grep -c '^url' "${T}/sent")"
+    check "env file untouched" grep -q '"b.example.org:192.0.2.2"' "$ENV_FILE"
+    # The check itself fails.
+    : > "${T}/sent"
+    echo 'NTPD_RS_NTS_SERVERS=("bad entry")' > "$ENV_FILE"
+    (trap cleanup EXIT; mode_notify_check) >/dev/null 2>&1
+    check "a check that can't run is reported" grep -q 'could not check the time servers' "${T}/sent"
+    check "with the reason" grep -q "Malformed NTPD_RS_NTS_SERVERS entry" "${T}/sent"
+)
+
+t_schedule() (
+    setup
+    stub_notify_curl
+    USER_CRONTAB="${CONFIG_HOME}/user_crontab"
+    SCRIPT_PATH="${POST_MAIN_DIR}/install_and_enforce_ntpd-rs.sh"
+    local s
+    for s in "23 5 3 * *" "*/5 0-6/2 1,15 1-12 0-7" "0 0 * * 7"; do check "accepts $s" cron_schedule_ok "$s"; done
+    for s in "" "* * * *" "60 0 * * *" "5 24 * * *" "1 1 0 * *" "1 1 1 13 *" "1 1 1 1 8" "1/5 * * * *" "a b c d e" \
+             "1,,2 * * * *" "5-2 * * * *" "*/0 * * * *" $'1 1 1 1 1\n* * * * *' "1 1 1 1 1 rm"; do
+        check_fails "refuses '$s'" cron_schedule_ok "$s"
+    done
+    cat > "${T}/bin/crontab" <<EOF
+#!/bin/bash
+[ "\$1 \$2" = "-u pi" ] || exit 9
+[ ! -e "${T}/cron-broken" ] || { echo "cannot read" >&2; exit 1; }
+if [ "\$3" = -l ]; then
+    [ -e "${T}/live" ] || { echo "no crontab for pi" >&2; exit 1; }
+    cat "${T}/live"
+else
+    cp "\$3" "${T}/live"
+fi
+EOF
+    chmod +x "${T}/bin/crontab"
+    printf '0 1 * * * firewalla-job\n' > "${T}/live"
+    printf '5 5 * * * /home/pi/other.sh' > "$USER_CRONTAB"   # no line break at the end
+    mode_install_cron "$CRON_SCHEDULE_DEFAULT" >/dev/null 2>&1
+    local want="23 5 3 * * sudo ${SCRIPT_PATH} --verify-sources --notify >/dev/null 2>&1 ${CRON_TAG}"
+    check_eq "user_crontab: added, the rest kept" $'5 5 * * * /home/pi/other.sh\n'"$want" "$(cat "$USER_CRONTAB")"
+    check_eq "live crontab: added, the rest kept" $'0 1 * * * firewalla-job\n'"$want" "$(cat "${T}/live")"
+    mode_install_cron "1 2 3 * *" >/dev/null 2>&1
+    check_eq "installed again: replaced" 1 "$(grep -c "$CRON_TAG" "$USER_CRONTAB")"
+    check "with the new time" grep -q '^1 2 3 \* \* sudo' "${T}/live"
+    check_fails "a bad schedule" mode_install_cron "61 * * * *"
+    check "changes nothing" grep -q '^1 2 3 \* \* sudo' "$USER_CRONTAB"
+    # A crontab that can't be read must not be taken for an empty one.
+    touch "${T}/cron-broken"
+    remove_cron >/dev/null 2>&1
+    rm "${T}/cron-broken"
+    check "unreadable crontab is left alone" grep -q firewalla-job "${T}/live"
+    check_fails "but user_crontab is changed" grep -q "$CRON_TAG" "$USER_CRONTAB"
+    remove_cron >/dev/null 2>&1
+    check_eq "removed" "0 1 * * * firewalla-job" "$(cat "${T}/live")"
+    check_eq "others kept" "5 5 * * * /home/pi/other.sh" "$(cat "$USER_CRONTAB")"
+    rm "$USER_CRONTAB"
+    remove_cron >/dev/null 2>&1
+    check "nothing to remove: no new file" [ ! -e "$USER_CRONTAB" ]
+)
+
+t_self_update() (
+    setup
+    stub_notify_curl    # only has to exist: github_api and download_file are replaced below
+    SCRIPT_PATH="${POST_MAIN_DIR}/install_and_enforce_ntpd-rs.sh"
+    printf '#!/bin/bash\nSCRIPT_VERSION="%s"\n' "$SCRIPT_VERSION" > "$SCRIPT_PATH"
+    chmod 750 "$SCRIPT_PATH"
+    local before
+    RELEASE="${T}/release"   # not a name that mode_self_update has as a local
+    before="$(cat "$SCRIPT_PATH")"
+    printf '#!/bin/bash\nSCRIPT_VERSION="99.0.1"\n' > "$RELEASE"
+    check_eq "blob_id is git's checksum" "$(git hash-object "$RELEASE" 2>/dev/null || blob_id "$RELEASE")" "$(blob_id "$RELEASE")"
+    github_api() {
+        case "$1" in
+            releases/latest) printf '{\n  "url": "x",\n  "tag_name": "%s",\n  "name": "n"\n}\n' "$TAG" ;;
+            contents/*ref=v99.0.1) printf '{\n  "name": "s",\n  "sha": "%s",\n  "size": 1\n}\n' "$SHA" ;;
+            *) return 1 ;;
+        esac
+    }
+    download_file() { cp "$RELEASE" "$2"; }
+    TAG="v${SCRIPT_VERSION}" SHA=""
+    check "newest already: fine" eval '(mode_self_update) >/dev/null 2>&1'
+    TAG=v1.0.0
+    (mode_self_update) >/dev/null 2>&1
+    check_eq "never goes back to an older one" "$before" "$(cat "$SCRIPT_PATH")"
+    TAG=v99.0.1 SHA=0123456789012345678901234567890123456789
+    refused() { grep -qF "$1" <<<"$( (mode_self_update) 2>&1)"; }
+    check "wrong checksum" refused "does not match GitHub's checksum"
+    check_eq "wrong checksum: unchanged" "$before" "$(cat "$SCRIPT_PATH")"
+    SHA=""
+    check "no checksum" refused "does not match GitHub's checksum"
+    printf 'SCRIPT_VERSION="99.0.1"\nif\n' > "$RELEASE"
+    SHA="$(blob_id "$RELEASE")"
+    check "not valid bash" refused "does not contain a valid script"
+    printf 'SCRIPT_VERSION="98.0.0"\n' > "$RELEASE"
+    SHA="$(blob_id "$RELEASE")"
+    check "another version than the release" refused "does not contain a valid script"
+    check_eq "still unchanged" "$before" "$(cat "$SCRIPT_PATH")"
+    printf '#!/bin/bash\nSCRIPT_VERSION="99.0.1"\n' > "$RELEASE"
+    SHA="$(blob_id "$RELEASE")"
+    (trap cleanup EXIT; mode_self_update) >/dev/null 2>&1
+    check_eq "updated" "$(cat "$RELEASE")" "$(cat "$SCRIPT_PATH")"
+    check_eq "mode kept" 750 "$(stat -c %a "$SCRIPT_PATH")"
+    check_eq "old version kept" "$before" "$(cat "${SCRIPT_PATH}.previous")"
+    check_eq "nothing else is left, and nothing else Firewalla would run" "install_and_enforce_ntpd-rs.sh install_and_enforce_ntpd-rs.sh.previous" \
+        "$(cd "$POST_MAIN_DIR" && find . -type f -printf '%f\n' | sort | xargs)"
+    mkdir "${POST_MAIN_DIR}/.git"
+    check "not in a git checkout" refused "part of a git checkout"
+    # 1.10 is newer than 1.9.
+    check "newer_version" newer_version 1.10.0 1.9.9
+    check_fails "newer_version: same" newer_version 1.9.0 1.9.0
+)
+
+t_new_arguments() (
+    setup
+    protect_output() { :; }
+    mode_notify_check() { echo notify; }
+    mode_install_cron() { echo "cron=$1"; }
+    check_eq "--verify-sources --notify" notify "$( (main --verify-sources --notify) 2>/dev/null)"
+    check_eq "--install-cron" "cron=${CRON_SCHEDULE_DEFAULT}" "$( (main --install-cron) 2>/dev/null)"
+    check_eq "--install-cron with a schedule" "cron=1 2 * * 0" "$( (main --install-cron "1 2 * * 0") 2>/dev/null)"
+    check_fails "--notify alone" main --notify
+    check_fails "--notify with --fix" main --verify-sources --fix --notify
+    check_fails "--self-update with another mode" main --self-update --rollback
+)
+
 # ─────────────────── MAIN ──────────────────────
 if [ "${EUID}" -ne 0 ]; then
     echo "Run as root (sudo $0)." >&2
@@ -1529,7 +1725,8 @@ for t in t_ip_validation t_hosts_block t_write_if_changed t_load_env_inputs t_so
          t_hooks_and_lock t_restart_tracking t_sandbox t_static_ula t_ula_auto t_ula_canonical t_ula_rollback_spelling t_ula_modes t_fail_open t_verify_dns t_intercept_exempt t_rollback t_machine_interface t_install_env t_env_backup_rotation t_machine_args t_lock_wait t_protect_output t_standalone \
          t_env_changed_while_loading t_env_backup_integrity t_leftovers t_install_record_refused \
          t_static_ula_interrupted t_fix_keeps_everything_else t_refresh_pins t_verify_dns_status t_srv_parsing t_verify_clock \
-         t_few_sources t_lan_wait t_download_bound t_verify_leaves_log_alone t_iptables; do
+         t_few_sources t_lan_wait t_download_bound t_verify_leaves_log_alone \
+         t_alerts t_scheduled_check t_schedule t_self_update t_new_arguments t_iptables; do
     echo "${t#t_}"
     out="$("$t" 2>&1)"
     [ -z "$out" ] || printf '%s\n' "$out"
