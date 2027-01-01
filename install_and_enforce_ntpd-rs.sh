@@ -37,7 +37,7 @@ export LC_ALL=C
 # ─────────────────── CONSTANTS ──────────────────────
 SCRIPT_PATH="$(realpath "$0")"
 SCRIPT_NAME="$(basename "$SCRIPT_PATH")"
-SCRIPT_VERSION="2.4.1"   # same as the release tag
+SCRIPT_VERSION="2.5.0"   # same as the release tag
 CANONICAL_NAME="install_and_enforce_ntpd-rs.sh"
 PROJECT="upmcplanetracker/ntpd-rs-nts-for-firewalla"
 
@@ -278,7 +278,7 @@ cleanup() {
         log "Script exited with error code ${exit_code}."
         fail_open
         if [ "$NOTIFY_FAILURE" -eq 1 ]; then
-            send_alert "Firewalla: could not check the time servers" "${LAST_ERROR:-It stopped with exit code ${exit_code}.} Log: ${LOG_FILE}" || true
+            send_alert "could not check the time servers" "${LAST_ERROR:-It stopped with exit code ${exit_code}.} Log: ${LOG_FILE}" || true
         fi
     fi
 }
@@ -2837,7 +2837,7 @@ mode_rollback() {
 # 1 with NOTIFY_PROBLEM set if there are no usable settings.
 load_notify() {
     local file="" f line key value
-    NOTIFY_URL="" NOTIFY_KIND="ntfy" NOTIFY_TOKEN="" NOTIFY_PROBLEM=""
+    NOTIFY_URL="" NOTIFY_KIND="ntfy" NOTIFY_TOKEN="" NOTIFY_NAME="" NOTIFY_PROBLEM=""
     for f in "${NOTIFY_FILES[@]}"; do
         [ ! -f "$f" ] || { file="$f"; break; }
     done
@@ -2854,6 +2854,7 @@ load_notify() {
             NOTIFY_URL)   NOTIFY_URL="$value" ;;
             NOTIFY_KIND)  NOTIFY_KIND="$value" ;;
             NOTIFY_TOKEN) NOTIFY_TOKEN="$value" ;;
+            NOTIFY_NAME)  NOTIFY_NAME="$value" ;;
         esac
     done < "$file"
     if [[ ! "$NOTIFY_URL" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]]; then
@@ -2866,24 +2867,31 @@ load_notify() {
     [ -z "$NOTIFY_PROBLEM" ]
 }
 
-# send_alert TITLE MESSAGE: up to three tries. curl gets everything on stdin,
+# send_alert TITLE MESSAGE: "Firewalla: " goes in front of the title, with
+# NOTIFY_NAME "Firewalla (name): ". Up to three tries. curl gets everything on stdin,
 # since every user of the box can read a command line; its config file quotes
 # strings like JSON does. Only the server is logged: whoever knows an ntfy topic
 # can read it.
 send_alert() {
-    local title="$1" message="$2" body out code try server
+    local title message="$2" body out code try server
     local -a headers=()
     if ! load_notify; then
         log "WARNING: no alert sent: ${NOTIFY_PROBLEM}."
         return 1
     fi
+    # The name goes into a header. A bad one is left out: the alert matters more than its name.
+    if [[ ! "$NOTIFY_NAME" =~ ^[A-Za-z0-9\ ._\'\(\)-]{0,32}$ ]]; then
+        log "WARNING: NOTIFY_NAME can have up to 32 letters, digits, spaces and . _ ' ( ) - (left out)."
+        NOTIFY_NAME=""
+    fi
+    title="Firewalla${NOTIFY_NAME:+ ($NOTIFY_NAME)}: $1"
     server="$(sed -E 's#^(https?://[^/]+).*#\1#' <<<"$NOTIFY_URL")"
     if [ "$NOTIFY_KIND" = "ntfy" ]; then
         headers=("Title: ${title}" "Tags: warning" "Content-Type: text/plain; charset=utf-8")
         body="$message"
     else
         headers=("Content-Type: application/json")
-        body="{\"key\":\"nts_sources\",\"title\":$(json_str "$title"),\"message\":$(json_str "$message"),\"state\":\"firing\",\"source\":\"${CANONICAL_NAME}\"}"
+        body="{\"key\":\"nts_sources\",\"title\":$(json_str "$title"),\"message\":$(json_str "$message"),\"state\":\"firing\",\"source\":\"${CANONICAL_NAME}\"${NOTIFY_NAME:+,\"firewalla\":$(json_str "$NOTIFY_NAME")}}"
     fi
     [ -z "$NOTIFY_TOKEN" ] || headers+=("Authorization: Bearer ${NOTIFY_TOKEN}")
     for try in 1 2 3; do
@@ -2929,14 +2937,14 @@ mode_notify_check() {
         2) LAST_ERROR="openssl is not installed."; exit 1 ;;
     esac
     found="$(sed -nE 's/^\[[^]]*\]   ((STALE|DEAD|FAIL) .*)$/\1/p' "$out" | tr -s ' ')"
-    send_alert "Firewalla: time servers need attention" "${found}
+    send_alert "time servers need attention" "${found}
 ${VERIFY_USABLE} of $(( ${#NTPD_RS_NTS_SERVERS[@]} + ${#NTPD_RS_NTS_POOLS[@]} )) still work. To fix: sudo ${SCRIPT_PATH} --verify-sources --fix" || true
     exit "$EXIT_SOURCES_NEED_FIX"
 }
 
 mode_test_notify() {
     load_notify || die "Alerts are off: ${NOTIFY_PROBLEM}."
-    send_alert "Firewalla: test from ${CANONICAL_NAME}" "Alerts about the time servers work." \
+    send_alert "test from ${CANONICAL_NAME}" "Alerts about the time servers work." \
         || die "The test alert could not be sent (see above)."
 }
 
