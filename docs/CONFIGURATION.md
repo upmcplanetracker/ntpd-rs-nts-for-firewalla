@@ -258,7 +258,7 @@ Alerts go to an [ntfy](https://ntfy.sh/) topic or a webhook. If you already use 
 
     NOTIFY_URL=https://ntfy.sh/your-topic
 
-`NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`. Try it with `--test-notify`.
+`NOTIFY_KIND=webhook` sends JSON instead, and `NOTIFY_TOKEN` is sent as `Authorization: Bearer ...`. With several Firewallas, `NOTIFY_NAME=Office` puts a name in the title (up to 32 letters, digits, spaces and `. _ ' ( ) -`): `Firewalla (Office): ...`. Try it with `--test-notify`.
 
 *   A server that fails is tested again 30 minutes later. Only what fails both times is reported (`STALE`, `DEAD` or a pool that `FAIL`s), as well as a check that could not run at all.
 *   It changes nothing. Fix it yourself with `--verify-sources --fix`.

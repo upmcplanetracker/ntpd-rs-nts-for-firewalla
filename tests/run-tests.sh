@@ -1550,8 +1550,18 @@ t_alerts() (
     printf '500\n200\n' > "${T}/codes"
     check "own settings come first; a server error is tried again" send_alert "t" "m"
     check_eq "two tries" 2 "$(grep -c '^url = "https://hook.example/x"' "${T}/sent")"
-    check "webhook JSON" grep -qF '\"title\":\"t\",\"message\":\"m\"' "${T}/sent"
+    check "webhook JSON" grep -qF '\"title\":\"Firewalla: t\",\"message\":\"m\"' "${T}/sent"
     check "token" grep -qF 'Authorization: Bearer abc.def' "${T}/sent"
+    check_fails "no name set: none sent" grep -qF '"firewalla' "${T}/sent"
+    echo 'NOTIFY_NAME="Mom'"'"'s (attic)"' >> "${NOTIFY_FILES[0]}"
+    check "with a name" send_alert t m
+    check "it is in the title" grep -qF "Firewalla (Mom's (attic)): t" "${T}/sent"
+    check "and in the JSON" grep -qF '\"firewalla\":\"Mom' "${T}/sent"
+    echo 'NOTIFY_NAME=a"b' >> "${NOTIFY_FILES[0]}"
+    : > "${T}/sent"
+    check "a bad name doesn't stop the alert" send_alert t m
+    check "it is left out" grep -qF 'Firewalla: t' "${T}/sent"
+    check "and the log says so" grep -qF 'NOTIFY_NAME can have' "$LOG_FILE"
     : > "${T}/sent"
     echo 403 > "${T}/codes"
     check_fails "a refusal is an error" send_alert t m
